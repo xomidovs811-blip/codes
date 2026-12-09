@@ -94,7 +94,10 @@ FROM_WHOM = [
     "Асадов Сухроб",
     "Курбонов Равшан",
     "Рахимов Мухаммад",
-    "Игамбердиев Далер",
+    # Игамбердиев Далер was replaced by Садриев Озод (same Telegram chat). His
+    # earlier forms keep "Игамбердиев Далер" unchanged; he stays reachable for
+    # filtering/editing them through his PERSON_ROUTES entry in .env.
+    "Садриев Озод",
     "Нарзикулов Суръат",
 ]
 
