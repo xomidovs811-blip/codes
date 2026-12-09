@@ -27,7 +27,8 @@ from app.config import (
 )
 from app import wizard
 from app.access import (
-    access_for_user, flag_person_request, is_member, link_phone, normalize_phone, notify_admins, persons_for_user,
+    access_for_user, flag_person_request, is_member, link_phone, normalize_phone, notify_admins, person_for_chat,
+    persons_for_user,
 )
 from app.db import SessionLocal, init_db
 from app.models import BotMenuMessage
@@ -198,11 +199,10 @@ async def _start_wizard_from_chat(message: Message, state: FSMContext, chat_digi
     admin) - the API checks the same again when saving.
     """
     chat_id = -int(chat_digits) if chat_digits.isdigit() else None
-    persons = [p for p, c in PERSON_ROUTES.items() if c == chat_id]
-    if not persons:
+    person = person_for_chat(chat_id)   # the chat's current person, if two share it
+    if not person:
         await wizard.start_wizard(message, state)
         return
-    person = persons[0]  # PERSON_ROUTES is one chat per person, so this is unambiguous
     user_id = message.from_user.id
     name, username = message.from_user.full_name, message.from_user.username
     allowed = await persons_for_user(message.bot, user_id, name, username)

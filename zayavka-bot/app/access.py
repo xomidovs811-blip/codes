@@ -59,6 +59,18 @@ def all_persons() -> List[str]:
     return list(FROM_WHOM) + sorted(p for p in PERSON_ROUTES if p not in FROM_WHOM)
 
 
+def person_for_chat(chat_id: Optional[int]) -> Optional[str]:
+    """
+    The person a Telegram chat files NEW forms for. A chat can be shared by
+    an earlier person (kept in PERSON_ROUTES so their old forms still route
+    and filter) and the one who took the chat over: the person still on the
+    form's list (FROM_WHOM) wins, otherwise the one listed last in .env.
+    """
+    persons = [p for p, c in PERSON_ROUTES.items() if c == chat_id]
+    current = [p for p in persons if p in FROM_WHOM]
+    return (current or persons or [None])[-1]
+
+
 def all_objects() -> List[str]:
     """Every building project (the fixed list plus the ones added in the bot)."""
     with SessionLocal() as db:
@@ -239,12 +251,12 @@ async def is_member(bot: Bot, chat_id: int, user_id: int) -> bool:
 
 
 async def persons_by_membership(bot: Bot, user_id: int) -> Set[str]:
-    """The persons whose Telegram chat this user is a member of."""
-    routes = list(PERSON_ROUTES.items())
-    if not routes:
+    """The persons whose Telegram chat this user is a member of (each chat's current person)."""
+    chats = list(dict.fromkeys(PERSON_ROUTES.values()))
+    if not chats:
         return set()
-    results = await asyncio.gather(*(is_member(bot, chat, user_id) for _, chat in routes))
-    return {name for (name, _), ok in zip(routes, results) if ok}
+    results = await asyncio.gather(*(is_member(bot, chat, user_id) for chat in chats))
+    return {person_for_chat(chat) for chat, ok in zip(chats, results) if ok}
 
 
 # --- the users table ------------------------------------------------------------
