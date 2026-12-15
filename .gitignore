@@ -1,0 +1,5 @@
+telegram_settings.txt
+*_log.txt
+sent_reports.txt
+*.lock
+__pycache__/
