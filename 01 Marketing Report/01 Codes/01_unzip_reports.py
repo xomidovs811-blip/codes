@@ -238,7 +238,14 @@ def open_source(source_dir):
             except OSError as e:
                 first_error = e
         log(f"ERROR: cannot open the server folder: {first_error}")
-        if not SERVER_USER:
+        if getattr(first_error, "winerror", None) == 1272:
+            log("   The server only allows GUEST access (no password), and Windows blocks that.")
+            log("   Fix (best): ask the server admin for a user account on the server with")
+            log("   read access to '1c_reports', then save it once in a command window:")
+            log(r"      cmdkey /add:192.168.1.101 /user:192.168.1.101\USERNAME /pass")
+            log("   (or fill in SERVER_USER / SERVER_PASSWORD at the top of this script).")
+            log("   Other fix: allow guest access on this PC - ask your IT department first.")
+        elif not SERVER_USER:
             log("   Open this folder once in Windows Explorer and save the login/password,")
             log("   or fill in SERVER_USER and SERVER_PASSWORD at the top of this script.")
         return False
