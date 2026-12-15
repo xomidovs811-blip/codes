@@ -43,7 +43,7 @@ SET_DATE_TO_YESTERDAY = True
 
 # True = run the unzip script first, so the report gets the newest 1C data
 RUN_UNZIP_FIRST = False
-UNZIP_SCRIPT = os.path.join(BASE_DIR, "01 Codes file", "00_Run_Unzip.py")
+UNZIP_SCRIPT = os.path.join(BASE_DIR, "01 Codes", "01 unzip_reports.py")
 
 # Stop waiting for the refresh after this many minutes
 REFRESH_TIMEOUT_MINUTES = 20
