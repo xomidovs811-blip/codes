@@ -419,5 +419,8 @@ def main():
 if __name__ == "__main__":
     code = main()
     if PAUSE_AT_END and sys.stdin and sys.stdin.isatty():
-        input("\nPress Enter to close...")
+        try:
+            input("\nPress Enter to close...")
+        except EOFError:  # started from a .bat file with no keyboard input
+            pass
     sys.exit(code)

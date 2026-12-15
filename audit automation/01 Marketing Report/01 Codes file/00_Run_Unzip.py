@@ -38,8 +38,11 @@ SOURCE_DIR = r"\\192.168.1.101\1c_reports\22.Запись для маркети�
 DEST_DIR = r"D:\audit automation\01 Marketing Report\00 Unzip files"
 
 # Server login. Leave empty ("") if Windows Explorer opens the folder without
-# asking for a password. Fill in if the script runs from Task Scheduler and
-# gets "access denied". Example: SERVER_USER = r"192.168.1.101\user1"
+# asking for a password. Fill in if you get "access denied" or WinError 1272.
+# Example: SERVER_USER = r"192.168.1.101\user1"
+# Better: put them in a file "server_login.txt" next to this script:
+#     USER=192.168.1.101\user1
+#     PASSWORD=...
 SERVER_USER = ""
 SERVER_PASSWORD = ""
 
@@ -73,6 +76,7 @@ PAUSE_AT_END = True
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(SCRIPT_DIR, "unzip_log.txt")
 LOCK_FILE = os.path.join(SCRIPT_DIR, "unzip_running.lock")
+SERVER_LOGIN_FILE = os.path.join(SCRIPT_DIR, "server_login.txt")
 MARKER_NAME = ".unzip_info.txt"
 IS_WINDOWS = os.name == "nt"
 
@@ -108,13 +112,18 @@ def log(message):
 
 
 # ---------------------------------------------------------------- helpers
+# Windows errors that mean "no permission / wrong login" - retrying is useless
+NO_RETRY_ERRORS = {5, 86, 1272, 1326, 1327, 1330, 1331, 1909, 2242}
+
+
 def with_retries(action, description):
     """Run action(); retry a few times on network/file errors."""
     for attempt in range(1, NETWORK_RETRIES + 1):
         try:
             return action()
         except OSError as e:
-            if attempt == NETWORK_RETRIES:
+            # Login / permission problems will not fix themselves - no retry
+            if attempt == NETWORK_RETRIES or getattr(e, "winerror", None) in NO_RETRY_ERRORS:
                 raise
             log(f"   {description} failed ({e}). Retry {attempt}/{NETWORK_RETRIES - 1} "
                 f"in {RETRY_WAIT_SECONDS} s...")
@@ -203,6 +212,22 @@ def remove_folder(path):
 
 
 # ---------------------------------------------------------------- server
+def load_server_login():
+    user, password = SERVER_USER.strip(), SERVER_PASSWORD
+    try:
+        with open(SERVER_LOGIN_FILE, encoding="utf-8-sig") as f:
+            for line in f:
+                key, _, value = line.partition("=")
+                key = key.strip().upper()
+                if key == "USER" and value.strip():
+                    user = value.strip()
+                elif key == "PASSWORD":
+                    password = value.rstrip("\r\n")
+    except OSError:
+        pass
+    return user, password
+
+
 def connect_to_server():
     """Check the server folder is reachable; log in with net use if needed."""
     try:
@@ -211,26 +236,34 @@ def connect_to_server():
     except OSError as e:
         first_error = e
 
-    if IS_WINDOWS and SERVER_USER:
+    user, password = load_server_login()
+    if IS_WINDOWS and user:
         share = "\\".join(SOURCE_DIR.split("\\")[:4])  # \\192.168.1.101\1c_reports
-        log(f"Logging in to {share} as {SERVER_USER} ...")
+        log(f"Logging in to {share} as {user} ...")
         result = subprocess.run(
-            ["net", "use", share, SERVER_PASSWORD, f"/user:{SERVER_USER}",
-             "/persistent:no"],
-            capture_output=True, text=True)
+            ["net", "use", share, password, f"/user:{user}", "/persistent:no"],
+            capture_output=True, text=True, encoding="cp866", errors="replace")
         if result.returncode != 0:
             log(f"   Login failed: {(result.stderr or result.stdout).strip()}")
         else:
             try:
                 os.listdir(SOURCE_DIR)
+                log("   Logged in")
                 return True
             except OSError as e:
                 first_error = e
 
     log(f"ERROR: cannot open the server folder: {first_error}")
-    log("Check that you can open this folder in Windows Explorer "
-        "(you may need to enter the server login/password there once), "
-        "or fill in SERVER_USER / SERVER_PASSWORD in the settings.")
+    code = getattr(first_error, "winerror", None)
+    if code == 1272:
+        log("   The server allows only GUEST access (no login), and Windows blocks that.")
+        log("   Fix: get a user name + password for the server and put them in")
+        log(f"   {SERVER_LOGIN_FILE}  (USER=... / PASSWORD=...)")
+    elif code in (5, 1326, 86):
+        log("   Wrong user name / password, or this user has no access to the folder.")
+    else:
+        log("   Check that you can open this folder in Windows Explorer, or put the server")
+        log(f"   login into {SERVER_LOGIN_FILE}  (USER=... / PASSWORD=...)")
     return False
 
 
@@ -476,5 +509,8 @@ if __name__ == "__main__":
         traceback.print_exc()
         release_lock()
     if PAUSE_AT_END and sys.stdin and sys.stdin.isatty():
-        input("\nPress Enter to close...")
+        try:
+            input("\nPress Enter to close...")
+        except EOFError:  # started from a .bat file with no keyboard input
+            pass
     sys.exit(exit_code)

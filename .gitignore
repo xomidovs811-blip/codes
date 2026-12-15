@@ -3,3 +3,4 @@ telegram_settings.txt
 sent_reports.txt
 *.lock
 __pycache__/
+server_login.txt
