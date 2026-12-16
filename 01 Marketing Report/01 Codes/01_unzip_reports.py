@@ -50,7 +50,7 @@ DEST_DIR = r"D:\audit automation\01 Marketing Report\00 Unzip files"
 
 # Login for the server. Leave both empty to use your normal Windows login
 # (or the login you already saved in Windows Explorer).
-SERVER_USER = ""          # e.g. r"DOMAIN\user" or r"192.168.1.101\user"
+SERVER_USER = ""          # e.g. "Auditor", r"DOMAIN\Auditor" or r"192.168.1.101\Auditor"
 SERVER_PASSWORD = ""
 
 # True  = also look for zips in subfolders of SOURCE_DIR
@@ -148,7 +148,7 @@ def with_retries(action, description):
         try:
             return action()
         except OSError as e:
-            if attempt == NETWORK_RETRIES:
+            if attempt == NETWORK_RETRIES or getattr(e, "winerror", None) in NO_RETRY_WINERRORS:
                 raise
             log(f"   {description} failed ({e}). Retry {attempt}/{NETWORK_RETRIES - 1} "
                 f"in {RETRY_WAIT_SECONDS} s...")
@@ -197,24 +197,58 @@ def server_reachable(host, port=445, timeout=3):
         return False
 
 
+# Windows errors where waiting and retrying does not help
+#   5 = access denied, 86 / 1326 = wrong login or password,
+#   1219 = already connected with another user, 1272 = guest access blocked
+NO_RETRY_WINERRORS = {5, 86, 1219, 1272, 1326}
+
+
+def run_net_use(args):
+    """Run 'net use ...'. Returns (exit_code, message)."""
+    try:
+        result = subprocess.run(["net", "use", *args], capture_output=True, text=True,
+                                encoding="oem" if IS_WINDOWS else None,
+                                errors="replace", timeout=60)
+        return result.returncode, (result.stdout + result.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return -1, str(e)
+
+
 def connect_share(share):
-    """Connect to the share with SERVER_USER / SERVER_PASSWORD (Windows 'net use')."""
+    """Log in to the share with SERVER_USER / SERVER_PASSWORD (Windows 'net use')."""
     if not (IS_WINDOWS and SERVER_USER):
         return False
-    log(f"Connecting to {share} as {SERVER_USER} ...")
-    cmd = ["net", "use", share, SERVER_PASSWORD, f"/user:{SERVER_USER}", "/persistent:no"]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        log(f"   'net use' failed: {e}")
-        return False
-    if result.returncode != 0:
-        msg = (result.stderr or result.stdout or "").strip()
-        if "1219" in msg:  # already connected with another user - that is fine
-            return True
-        log(f"   'net use' failed: {msg}")
-        return False
-    return True
+    host = share.lstrip("\\").split("\\")[0]
+
+    # "Auditor" may be a domain user or a user of the server itself - try both
+    if "\\" in SERVER_USER or "@" in SERVER_USER:
+        users = [SERVER_USER]
+    else:
+        users = [SERVER_USER, f"{host}\\{SERVER_USER}"]
+
+    msg = ""
+    for user in users:
+        log(f"Logging in to {share} as {user} ...")
+        for attempt in range(2):
+            code, msg = run_net_use([share, SERVER_PASSWORD, f"/user:{user}", "/persistent:no"])
+            if code == 0:
+                log("   Logged in.")
+                return True
+            if "1219" in msg and attempt == 0:
+                # An old (guest) connection to this server is in the way - close it
+                log("   Old connection to the server found - closing it and trying again...")
+                run_net_use([share, "/delete", "/y"])
+                run_net_use([f"\\\\{host}\\IPC$", "/delete", "/y"])
+                continue
+            break
+        log(f"   Could not log in: {msg}")
+
+    if "1326" in msg or "86" in msg.split():
+        log("   Wrong user name or password - check SERVER_USER / SERVER_PASSWORD.")
+    elif "1219" in msg:
+        log("   Windows is still connected to this server with another login.")
+        log("   Close all Explorer windows of the server (or restart the PC) and run again.")
+    return False
 
 
 def open_source(source_dir):
@@ -227,27 +261,28 @@ def open_source(source_dir):
             log("   Check the network / VPN, and that the server is switched on.")
             return False
 
+        # Log in with the user name / password from the settings (if given)
+        if SERVER_USER and IS_WINDOWS:
+            try:
+                os.listdir(source_dir)          # already logged in?
+            except OSError:
+                if not connect_share(share):
+                    log("ERROR: could not log in to the server.")
+                    return False
+
     try:
         with_retries(lambda: os.listdir(source_dir), "Opening server folder")
         return True
-    except OSError as first_error:
-        if share and connect_share(share):
-            try:
-                os.listdir(source_dir)
-                return True
-            except OSError as e:
-                first_error = e
-        log(f"ERROR: cannot open the server folder: {first_error}")
-        if getattr(first_error, "winerror", None) == 1272:
-            log("   The server only allows GUEST access (no password), and Windows blocks that.")
-            log("   Fix (best): ask the server admin for a user account on the server with")
-            log("   read access to '1c_reports', then save it once in a command window:")
-            log(r"      cmdkey /add:192.168.1.101 /user:192.168.1.101\USERNAME /pass")
-            log("   (or fill in SERVER_USER / SERVER_PASSWORD at the top of this script).")
-            log("   Other fix: allow guest access on this PC - ask your IT department first.")
-        elif not SERVER_USER:
-            log("   Open this folder once in Windows Explorer and save the login/password,")
-            log("   or fill in SERVER_USER and SERVER_PASSWORD at the top of this script.")
+    except OSError as e:
+        log(f"ERROR: cannot open the server folder: {e}")
+        if getattr(e, "winerror", None) == 1272 and not SERVER_USER:
+            log("   The server only allows GUEST access, and Windows blocks that.")
+            log("   Fill in SERVER_USER and SERVER_PASSWORD at the top of this script.")
+        elif getattr(e, "winerror", None) in (2, 3, 53, 67):
+            log("   The folder name may be wrong - check SOURCE_DIR at the top of this script.")
+        elif SERVER_USER:
+            log("   Logged in, but this user cannot open the folder - "
+                "ask the server admin to give it read access.")
         return False
 
 
