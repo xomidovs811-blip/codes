@@ -1,31 +1,36 @@
 # -*- coding: utf-8 -*-
 r"""
-Step 2 of the Marketing Report: refresh the latest Excel report and save it as PDF.
+Step 2 of the Marketing Report: update the latest Excel report and save it as PDF.
 
   1. Finds the LAST (newest) Excel file in
          D:\audit automation\01 Marketing Report\02 Reports
   2. Opens it in Excel (hidden), with editing allowed
      ("Разрешить редактирование" - the Protected View / "blocked file" mark
      is removed automatically).
-  3. Data -> Refresh All, and waits until every query / connection / pivot
+  3. Writes YESTERDAY's date into the "Дата" field (the cell to the right of
+     the "Дата" label at the top of the report).
+  4. Data -> Refresh All, and waits until every query / connection / pivot
      table has finished refreshing and Excel has finished calculating.
-  4. Saves the file.
-  5. Exports the report as a LANDSCAPE PDF (A4, scaled to fit the page) to
+  5. Saves the file.
+  6. Makes a LANDSCAPE PDF of only the report table (the area with data on
+     the report sheet - no empty cells, no other sheets), the whole table on
+     one page, in
          D:\audit automation\01 Marketing Report\03 PDF
-     named "<report file name> <report date>.pdf", where the report date
-     is yesterday (e.g. "Marketing report 16.12.2026.pdf").
-  6. Closes the file and Excel.
+     The PDF gets the report's file name with the report date, e.g.
+         "Записы Кол центр за 15-12-2026.xlsx" -> "Записы Кол центр за 16-12-2026.pdf"
+  7. Closes the file and Excel.
 
 The page settings used for the PDF are NOT saved into the Excel file.
 
 Needs: Windows, Microsoft Excel, Python 3 and the "pywin32" package
-       (the .bat file installs pywin32 automatically if it is missing).
+       (installed automatically if it is missing).
 
 Command line options (all optional):
   --file PATH        use this Excel file instead of the newest one
-  --date DD.MM.YYYY  report date for the PDF name (default: yesterday)
+  --date DD.MM.YYYY  report date to write into "Дата" (default: yesterday)
+  --no-date          do not change the "Дата" field
   --no-refresh       do not refresh, only make the PDF
-  --no-pdf           only refresh and save, no PDF
+  --no-pdf           only update and save, no PDF
   --no-pause         do not wait for Enter at the end (for Task Scheduler)
 """
 
@@ -45,32 +50,41 @@ PDF_DIR = r"D:\audit automation\01 Marketing Report\03 PDF"
 # Which files count as reports
 REPORT_EXTENSIONS = (".xlsx", ".xlsm", ".xlsb", ".xls")
 
-# Report date:
-#   1) the date written in the file name, e.g. "... за 15-12-2026.xlsx" -> 15.12.2026
-#   2) if the name has no date: today minus this many days (1 = yesterday)
+# Report date = today minus this many days (1 = yesterday)
 REPORT_DAYS_BACK = 1
 DATE_FORMAT = "%d.%m.%Y"                 # 16.12.2026
 
-# PDF file name. {name} = Excel file name without extension, {date} = report date
+# The "Дата" field: the script finds the cell with this text and writes the
+# date into the cell to the right of it.
+DATE_LABEL = "Дата"
+# Or give the exact cell, e.g. "C2" or "Отчет!C2". Empty = find it by DATE_LABEL.
+DATE_CELL = ""
+
+# PDF file name. {name} = Excel file name without extension, {date} = report date.
+# If the Excel file name already has a date in it (like "за 15-12-2026"),
+# that date is replaced with the report date instead.
 PDF_NAME_TEMPLATE = "{name} {date}"
-# Used when the Excel file name already contains the date (so it is not written twice)
-PDF_NAME_TEMPLATE_DATE_IN_NAME = "{name}"
 
 # Which sheets go into the PDF.
-#   []                      = all visible sheets
-#   ["Отчет"]               = only this sheet
-#   ["Отчет", "Итоги"]      = these sheets, in the workbook's order
+#   []                 = only the report sheet (the one with the "Дата" field)
+#   ["Отчет"]          = this sheet
+#   ["Отчет", "Итоги"] = these sheets, in the workbook's order
 PDF_SHEETS = []
 
-# How to fit each sheet on the landscape page:
-#   "auto"  = whole sheet on ONE page if it stays readable, otherwise
-#             fit the width and let it continue on more pages
-#   "page"  = always the whole sheet on one page
+# True  = PDF shows only the area with data (the table, as on screen)
+# False = use the sheet's own print area / everything Excel would print
+PDF_ONLY_TABLE = True
+
+# How to fit the table on the landscape page:
+#   "page"  = the whole table on ONE page (best for Telegram / phone - a PDF
+#             stays sharp when you zoom in)
+#   "auto"  = one page if it stays readable on paper, otherwise fit the width
+#             and continue on more pages
 #   "width" = always fit the width only (as many pages tall as needed)
-PDF_FIT = "auto"
+PDF_FIT = "page"
 
 PAPER_SIZE = 9          # 9 = A4, 8 = A3
-MARGIN_CM = 1.0         # page margins in centimetres
+MARGIN_CM = 0.7         # page margins in centimetres
 
 # Give up waiting for the refresh after this many minutes
 REFRESH_TIMEOUT_MINUTES = 30
@@ -95,12 +109,19 @@ XL_TYPE_PDF = 0
 XL_QUALITY_STANDARD = 0
 XL_CONN_OLEDB = 1
 XL_CONN_ODBC = 2
+XL_VALUES = -4163
+XL_WHOLE = 1
+XL_PART = 2
+XL_BY_ROWS = 1
+XL_BY_COLUMNS = 2
+XL_NEXT = 1
+XL_PREVIOUS = 2
 MSO_SECURITY_LOW = 1            # macros allowed
 MSO_SECURITY_FORCE_DISABLE = 3  # macros off, no questions
 
 CM_TO_POINTS = 28.3465
 PAPER_CM = {9: (29.7, 21.0), 8: (42.0, 29.7)}   # landscape width x height
-# "auto" fit: put the sheet on one page if that shrinks it no more than this
+# "auto" fit: put the table on one page if that shrinks it no more than this
 AUTO_ONE_PAGE_MAX_PAGES = 1.6
 
 try:
@@ -132,15 +153,16 @@ def log(message):
 
 
 # ------------------------------------------------------------ file helpers --
-_DATE_IN_NAME = re.compile(r"(?<!\d)(\d{1,2})[.\-_ ](\d{1,2})[.\-_ ](\d{4})(?!\d)")
+# A date inside a file name: 15-12-2026, 15.12.2026, 15_12_2026, 15 12 2026
+_DATE_IN_NAME = re.compile(r"(?<!\d)(\d{1,2})([.\-_ ])(\d{1,2})\2(\d{4})(?!\d)")
 
 
 def date_from_name(file_name):
-    """The last valid date written in a file name (15-12-2026, 15.12.2026, 15_12_2026)."""
+    """The last valid date written in a file name, or None."""
     found = None
-    for d, m, y in _DATE_IN_NAME.findall(file_name):
+    for m in _DATE_IN_NAME.finditer(file_name):
         try:
-            found = date(int(y), int(m), int(d))
+            found = date(int(m.group(4)), int(m.group(3)), int(m.group(1)))
         except ValueError:
             pass
     return found
@@ -173,9 +195,17 @@ def unblock_file(path):
 
 
 def pdf_path_for(report_path, report_date):
+    """'Записы Кол центр за 15-12-2026.xlsx' + 16.12.2026 -> '...за 16-12-2026.pdf'"""
     name = os.path.splitext(os.path.basename(report_path))[0].strip()
-    template = PDF_NAME_TEMPLATE_DATE_IN_NAME if date_from_name(name) else PDF_NAME_TEMPLATE
-    file_name = template.format(name=name, date=report_date.strftime(DATE_FORMAT))
+    matches = [m for m in _DATE_IN_NAME.finditer(name) if date_from_name(m.group(0))]
+    if matches:
+        m = matches[-1]
+        sep = m.group(2)
+        new_date = sep.join([f"{report_date.day:02d}", f"{report_date.month:02d}",
+                             str(report_date.year)])
+        file_name = name[:m.start()] + new_date + name[m.end():]
+    else:
+        file_name = PDF_NAME_TEMPLATE.format(name=name, date=report_date.strftime(DATE_FORMAT))
     file_name = "".join("_" if c in '<>:"/\\|?*' else c for c in file_name).strip(" .")
     return os.path.join(PDF_DIR, file_name + ".pdf")
 
@@ -189,6 +219,11 @@ def is_file_locked(path):
         return True
     except OSError:
         return False
+
+
+def excel_serial(d):
+    """Date as Excel's day number (avoids any time-zone shift when writing)."""
+    return (d - date(1899, 12, 30)).days
 
 
 # ------------------------------------------------------------- COM helpers --
@@ -257,7 +292,7 @@ class Excel:
             pass
 
 
-# ------------------------------------------------------------ main steps --
+# --------------------------------------------------------- open / refresh --
 def open_workbook(app, path):
     wb = com_retry(lambda: app.Workbooks.Open(
         path, UpdateLinks=0, ReadOnly=False, IgnoreReadOnlyRecommended=True,
@@ -307,7 +342,7 @@ def refresh_workbook(app, wb):
     # Background refresh OFF, so RefreshAll waits for each query to finish.
     # (The original settings are put back before saving.)
     original = []
-    for name, part in parts:
+    for _name, part in parts:
         try:
             original.append((part, part.BackgroundQuery))
             part.BackgroundQuery = False
@@ -352,9 +387,8 @@ def refresh_workbook(app, wb):
     # Warn about connections that did not get a new refresh date (= probably failed)
     for name, part in parts:
         try:
-            refreshed = part.RefreshDate
-            refreshed = datetime(refreshed.year, refreshed.month, refreshed.day,
-                                 refreshed.hour, refreshed.minute, refreshed.second)
+            r = part.RefreshDate
+            refreshed = datetime(r.year, r.month, r.day, r.hour, r.minute, r.second)
             if refreshed < started - timedelta(minutes=1):
                 log(f"   WARNING: connection '{name}' was not refreshed "
                     f"(last refresh {refreshed:%d.%m.%Y %H:%M}). Check it in Excel.")
@@ -364,54 +398,151 @@ def refresh_workbook(app, wb):
     log(f"   Refresh finished in {time.time() - t0:.0f} s.")
 
 
-def choose_sheets(wb):
+# ------------------------------------------------------------ "Дата" field --
+def all_sheets(wb):
+    return [wb.Sheets(i) for i in range(1, wb.Sheets.Count + 1)]
+
+
+def find_date_cell(wb):
+    """Returns (sheet, cell) of the 'Дата' value cell, or (None, None)."""
+    if DATE_CELL:
+        if "!" in DATE_CELL:
+            sheet_name, address = DATE_CELL.rsplit("!", 1)
+            sheet = wb.Sheets(sheet_name.strip("'"))
+        else:
+            sheet, address = wb.ActiveSheet, DATE_CELL
+        return sheet, sheet.Range(address)
+
+    # Search the active sheet first, then the other visible sheets
+    sheets = [wb.ActiveSheet] + [s for s in all_sheets(wb)
+                                 if s.Name != wb.ActiveSheet.Name and s.Visible == XL_SHEET_VISIBLE]
+    # 1st try: a cell that is exactly "Дата"; 2nd try: a cell containing it ("Дата:")
+    for look_at in (XL_WHOLE, XL_PART):
+        for sheet in sheets:
+            cell = _find_label(sheet, look_at)
+            if cell is not None:
+                return sheet, cell
+    return None, None
+
+
+def _find_label(sheet, look_at):
+    """Value cell to the right of the first (top-left) DATE_LABEL cell on the sheet."""
+    try:
+        cells = sheet.Cells
+        last = cells(sheet.Rows.Count, sheet.Columns.Count)
+        # Search starts after the very last cell, so the FIRST (top-left)
+        # "Дата" is found - the field at the top, not the table header below.
+        label = cells.Find(DATE_LABEL, last, XL_VALUES, look_at, XL_BY_ROWS, XL_NEXT, False)
+        if label is None:
+            return None
+        if look_at == XL_PART and len(str(label.Text).strip()) > len(DATE_LABEL) + 2:
+            return None      # a longer text that only mentions "Дата" - not the field
+    except Exception:
+        return None
+    area = label.MergeArea               # the label may be several merged cells
+    return sheet.Cells(area.Row, area.Column + area.Columns.Count)
+
+
+def write_report_date(wb, report_date):
+    """Write the report date into the 'Дата' field. Returns the report sheet."""
+    sheet, cell = find_date_cell(wb)
+    if cell is None:
+        raise RuntimeError(f"could not find the '{DATE_LABEL}' field in the report. "
+                           "Set DATE_CELL in the settings (e.g. \"C2\").")
+    address = cell.Address.replace("$", "")
+    old_text = cell.Text
+    if cell.HasFormula:
+        log(f"   Note: '{DATE_LABEL}' cell {address} had a formula ({cell.Formula}) - "
+            "it is replaced with the date.")
+    cell.Value = excel_serial(report_date)
+    if str(cell.NumberFormat).lower() in ("general", "@", ""):
+        cell.NumberFormat = "dd.mm.yyyy"
+    log(f"   '{DATE_LABEL}' on sheet '{sheet.Name}', cell {address}: "
+        f"{old_text or '(empty)'}  ->  {cell.Text}")
+    return sheet
+
+
+# --------------------------------------------------------------------- PDF --
+def table_range(sheet):
+    """The area of the sheet that really holds data (first to last filled
+    row and column), widened to cover merged title cells."""
+    cells = sheet.Cells
+    last = cells(sheet.Rows.Count, sheet.Columns.Count)
+    first = cells(1, 1)
+    top = cells.Find("*", last, XL_VALUES, XL_PART, XL_BY_ROWS, XL_NEXT, False)
+    if top is None:
+        return None
+    left = cells.Find("*", last, XL_VALUES, XL_PART, XL_BY_COLUMNS, XL_NEXT, False)
+    bottom = cells.Find("*", first, XL_VALUES, XL_PART, XL_BY_ROWS, XL_PREVIOUS, False)
+    right = cells.Find("*", first, XL_VALUES, XL_PART, XL_BY_COLUMNS, XL_PREVIOUS, False)
+    r1, c1, r2, c2 = top.Row, left.Column, bottom.Row, right.Column
+
+    # Merged title bars ("Показатели за 30 дней...") can be wider than the data
+    for r in range(r1, min(r2, r1 + 500) + 1):
+        for c in (c1, c2):
+            try:
+                area = cells(r, c).MergeArea
+                c1 = min(c1, area.Column)
+                c2 = max(c2, area.Column + area.Columns.Count - 1)
+                r2 = max(r2, area.Row + area.Rows.Count - 1)
+            except Exception:
+                pass
+    return sheet.Range(cells(r1, c1), cells(r2, c2))
+
+
+def choose_sheets(wb, report_sheet):
     """Sheets that go into the PDF."""
-    sheets = [wb.Sheets(i) for i in range(1, wb.Sheets.Count + 1)]
-    if not PDF_SHEETS:
-        chosen = [s for s in sheets if s.Visible == XL_SHEET_VISIBLE]
-    else:
+    sheets = all_sheets(wb)
+    if PDF_SHEETS:
         wanted = [n.strip().lower() for n in PDF_SHEETS]
         chosen = [s for s in sheets if s.Name.strip().lower() in wanted]
         found = {s.Name.strip().lower() for s in chosen}
         for n in PDF_SHEETS:
             if n.strip().lower() not in found:
                 log(f"   WARNING: sheet '{n}' not found in the report.")
+    elif report_sheet is not None:
+        chosen = [report_sheet]
+    else:
+        chosen = [wb.ActiveSheet]
     if not chosen:
         raise RuntimeError("no sheets to put into the PDF - check PDF_SHEETS in the settings.")
     return chosen
 
 
-def print_range(sheet):
-    try:
-        area = sheet.PageSetup.PrintArea
-        if area:
-            return sheet.Range(area.split(",")[0])
-    except Exception:
-        pass
-    return sheet.UsedRange
-
-
 def set_page_setup(app, sheet):
-    """Landscape, A4, narrow margins, scaled to fit."""
+    """Landscape, only the table, scaled to fit. Returns a short description."""
     paper_w, paper_h = PAPER_CM.get(PAPER_SIZE, PAPER_CM[9])
     page_w = (paper_w - 2 * MARGIN_CM) * CM_TO_POINTS
-    page_h = (paper_h - 2 * MARGIN_CM - 1.0) * CM_TO_POINTS   # 1 cm for header/footer
+    page_h = (paper_h - 2 * MARGIN_CM - 0.6) * CM_TO_POINTS
+
+    rng = None
+    if PDF_ONLY_TABLE:
+        try:
+            rng = table_range(sheet)
+        except Exception:
+            rng = None
+    if rng is None:
+        try:
+            area = sheet.PageSetup.PrintArea
+            rng = sheet.Range(area.split(",")[0]) if area else sheet.UsedRange
+        except Exception:
+            rng = None
 
     fit_one_page = PDF_FIT == "page"
-    if PDF_FIT == "auto":
+    if PDF_FIT == "auto" and rng is not None:
         try:
-            rng = print_range(sheet)
             scale = min(1.0, page_w / max(rng.Width, 1))
-            pages_tall = rng.Height * scale / page_h
-            fit_one_page = pages_tall <= AUTO_ONE_PAGE_MAX_PAGES
+            fit_one_page = rng.Height * scale / page_h <= AUTO_ONE_PAGE_MAX_PAGES
         except Exception:
-            fit_one_page = False   # chart sheets etc.
+            fit_one_page = False
 
     try:
         app.PrintCommunication = False   # much faster page setup
     except Exception:
         pass
     ps = sheet.PageSetup
+    if PDF_ONLY_TABLE and rng is not None:
+        ps.PrintArea = rng.Address
     ps.Orientation = XL_LANDSCAPE
     try:
         ps.PaperSize = PAPER_SIZE
@@ -420,8 +551,9 @@ def set_page_setup(app, sheet):
     margin = MARGIN_CM * CM_TO_POINTS
     ps.LeftMargin = ps.RightMargin = margin
     ps.TopMargin = ps.BottomMargin = margin
-    ps.HeaderMargin = ps.FooterMargin = 0.5 * CM_TO_POINTS
+    ps.HeaderMargin = ps.FooterMargin = 0.3 * CM_TO_POINTS
     ps.CenterHorizontally = True
+    ps.CenterVertically = False
     ps.Zoom = False
     ps.FitToPagesWide = 1
     ps.FitToPagesTall = 1 if fit_one_page else False
@@ -429,22 +561,22 @@ def set_page_setup(app, sheet):
         app.PrintCommunication = True
     except Exception:
         pass
-    return "one page" if fit_one_page else "fit to width"
+
+    where = rng.Address.replace("$", "") if rng is not None else "print area"
+    return f"{where}, landscape, " + ("whole table on one page" if fit_one_page else "fit to width")
 
 
-def export_pdf(app, wb, pdf_path):
-    chosen = choose_sheets(wb)
+def export_pdf(app, wb, report_sheet, pdf_path):
+    chosen = choose_sheets(wb, report_sheet)
     chosen_names = {s.Name for s in chosen}
 
     for sheet in chosen:
         if sheet.Visible != XL_SHEET_VISIBLE:
             sheet.Visible = XL_SHEET_VISIBLE   # a hidden sheet named in PDF_SHEETS
-        how = set_page_setup(app, sheet)
-        log(f"   Sheet '{sheet.Name}': landscape, {how}")
+        log(f"   Sheet '{sheet.Name}': {set_page_setup(app, sheet)}")
 
     # Hide the sheets that should not be in the PDF (not saved - file is already saved)
-    for i in range(1, wb.Sheets.Count + 1):
-        s = wb.Sheets(i)
+    for s in all_sheets(wb):
         if s.Name not in chosen_names and s.Visible == XL_SHEET_VISIBLE:
             try:
                 s.Visible = XL_SHEET_HIDDEN
@@ -467,6 +599,7 @@ def export_pdf(app, wb, pdf_path):
     log(f"   PDF saved: {pdf_path}  ({os.path.getsize(pdf_path) / 1024:.0f} KB)")
 
 
+# ----------------------------------------------------------------- pywin32 --
 class RestartNeeded(Exception):
     """pywin32 was just installed - the script is run again to load it."""
 
@@ -492,10 +625,11 @@ def ensure_pywin32():
     raise RestartNeeded()
 
 
+# -------------------------------------------------------------------- main --
 def main(opts):
     rotate_log()
     log("=" * 60)
-    log("Start: refresh report and make PDF")
+    log("Start: update report and make PDF")
 
     # --- which report ---
     if opts.file:
@@ -522,8 +656,7 @@ def main(opts):
             log("ERROR: --date must look like 16.12.2026")
             return 1
     else:
-        report_date = (date_from_name(os.path.basename(report))
-                       or date.today() - timedelta(days=REPORT_DAYS_BACK))
+        report_date = date.today() - timedelta(days=REPORT_DAYS_BACK)
     pdf_path = pdf_path_for(report, report_date)
     log(f"Report date: {report_date.strftime(DATE_FORMAT)}")
 
@@ -545,20 +678,29 @@ def main(opts):
         excel = Excel()
         wb = open_workbook(excel.app, report)
 
-        if not opts.no_refresh:
-            log("2. Refreshing data ...")
-            refresh_workbook(excel.app, wb)
-            log("3. Saving ...")
-            com_retry(lambda: wb.Save())
-            log("   Saved.")
+        report_sheet = None
+        if not opts.no_date:
+            log(f"2. Writing the report date into '{DATE_LABEL}' ...")
+            report_sheet = write_report_date(wb, report_date)
         else:
-            log("2-3. Refresh skipped (--no-refresh).")
+            log(f"2. '{DATE_LABEL}' not changed (--no-date).")
+            report_sheet = find_date_cell(wb)[0]
+
+        if not opts.no_refresh:
+            log("3. Refreshing data ...")
+            refresh_workbook(excel.app, wb)
+        else:
+            log("3. Refresh skipped (--no-refresh).")
+
+        log("4. Saving ...")
+        com_retry(lambda: wb.Save())
+        log("   Saved.")
 
         if not opts.no_pdf:
-            log("4. Making PDF ...")
-            export_pdf(excel.app, wb, pdf_path)
+            log("5. Making PDF ...")
+            export_pdf(excel.app, wb, report_sheet, pdf_path)
         else:
-            log("4. PDF skipped (--no-pdf).")
+            log("5. PDF skipped (--no-pdf).")
 
     except pywintypes.com_error as e:
         log(f"ERROR from Excel: {com_message(e)}")
@@ -574,7 +716,7 @@ def main(opts):
                 pass
             wb = None
         if excel is not None:
-            log("5. Closing Excel.")
+            log("6. Closing Excel.")
             excel.quit()
 
     log(f"Finished OK in {time.time() - t0:.0f} s.")
@@ -582,11 +724,12 @@ def main(opts):
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Refresh the latest marketing report and save it as PDF.")
+    p = argparse.ArgumentParser(description="Update the latest marketing report and save it as PDF.")
     p.add_argument("--file", help="Excel file to use (default: newest file in 02 Reports)")
-    p.add_argument("--date", help="report date for the PDF name, DD.MM.YYYY (default: yesterday)")
+    p.add_argument("--date", help="report date DD.MM.YYYY (default: yesterday)")
+    p.add_argument("--no-date", action="store_true", help="do not change the 'Дата' field")
     p.add_argument("--no-refresh", action="store_true", help="do not refresh, only make the PDF")
-    p.add_argument("--no-pdf", action="store_true", help="only refresh and save")
+    p.add_argument("--no-pdf", action="store_true", help="only update and save")
     p.add_argument("--no-pause", action="store_true", help="do not wait for Enter at the end")
     return p.parse_args()
 
