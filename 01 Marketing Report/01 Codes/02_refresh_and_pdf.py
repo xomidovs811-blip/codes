@@ -30,8 +30,9 @@ Command line options (all optional):
 """
 
 import argparse
-import math
 import os
+import re
+import subprocess
 import sys
 import time
 import traceback
@@ -44,12 +45,16 @@ PDF_DIR = r"D:\audit automation\01 Marketing Report\03 PDF"
 # Which files count as reports
 REPORT_EXTENSIONS = (".xlsx", ".xlsm", ".xlsb", ".xls")
 
-# Report date = today minus this many days (1 = yesterday)
+# Report date:
+#   1) the date written in the file name, e.g. "... за 15-12-2026.xlsx" -> 15.12.2026
+#   2) if the name has no date: today minus this many days (1 = yesterday)
 REPORT_DAYS_BACK = 1
 DATE_FORMAT = "%d.%m.%Y"                 # 16.12.2026
 
 # PDF file name. {name} = Excel file name without extension, {date} = report date
 PDF_NAME_TEMPLATE = "{name} {date}"
+# Used when the Excel file name already contains the date (so it is not written twice)
+PDF_NAME_TEMPLATE_DATE_IN_NAME = "{name}"
 
 # Which sheets go into the PDF.
 #   []                      = all visible sheets
@@ -127,8 +132,23 @@ def log(message):
 
 
 # ------------------------------------------------------------ file helpers --
+_DATE_IN_NAME = re.compile(r"(?<!\d)(\d{1,2})[.\-_ ](\d{1,2})[.\-_ ](\d{4})(?!\d)")
+
+
+def date_from_name(file_name):
+    """The last valid date written in a file name (15-12-2026, 15.12.2026, 15_12_2026)."""
+    found = None
+    for d, m, y in _DATE_IN_NAME.findall(file_name):
+        try:
+            found = date(int(y), int(m), int(d))
+        except ValueError:
+            pass
+    return found
+
+
 def find_last_report(folder):
-    """Newest Excel file in the folder (by 'Date modified')."""
+    """The newest Excel report: the latest date in the file name,
+    or - for files without a date in the name - the latest 'Date modified'."""
     candidates = []
     for name in os.listdir(folder):
         path = os.path.join(folder, name)
@@ -138,7 +158,8 @@ def find_last_report(folder):
             candidates.append(path)
     if not candidates:
         return None
-    return max(candidates, key=os.path.getmtime)
+    return max(candidates, key=lambda p: (date_from_name(os.path.basename(p)) or date.min,
+                                          os.path.getmtime(p)))
 
 
 def unblock_file(path):
@@ -153,7 +174,8 @@ def unblock_file(path):
 
 def pdf_path_for(report_path, report_date):
     name = os.path.splitext(os.path.basename(report_path))[0].strip()
-    file_name = PDF_NAME_TEMPLATE.format(name=name, date=report_date.strftime(DATE_FORMAT))
+    template = PDF_NAME_TEMPLATE_DATE_IN_NAME if date_from_name(name) else PDF_NAME_TEMPLATE
+    file_name = template.format(name=name, date=report_date.strftime(DATE_FORMAT))
     file_name = "".join("_" if c in '<>:"/\\|?*' else c for c in file_name).strip(" .")
     return os.path.join(PDF_DIR, file_name + ".pdf")
 
@@ -445,6 +467,31 @@ def export_pdf(app, wb, pdf_path):
     log(f"   PDF saved: {pdf_path}  ({os.path.getsize(pdf_path) / 1024:.0f} KB)")
 
 
+class RestartNeeded(Exception):
+    """pywin32 was just installed - the script is run again to load it."""
+
+
+def ensure_pywin32():
+    """pywin32 lets Python control Excel. Install it automatically if missing."""
+    try:
+        import win32com.client  # noqa: F401
+        return True
+    except ImportError:
+        pass
+    if os.environ.get("REFRESH_PDF_RESTARTED"):
+        log("ERROR: pywin32 was installed but still cannot be loaded. "
+            "Restart the PC and run again.")
+        return False
+    log("The 'pywin32' package is missing - installing it now (needs internet) ...")
+    result = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "pywin32"])
+    if result.returncode != 0:
+        log("ERROR: could not install pywin32. Run this in a command window:")
+        log("   py -m pip install pywin32")
+        return False
+    log("pywin32 installed. Starting the script again ...")
+    raise RestartNeeded()
+
+
 def main(opts):
     rotate_log()
     log("=" * 60)
@@ -475,7 +522,8 @@ def main(opts):
             log("ERROR: --date must look like 16.12.2026")
             return 1
     else:
-        report_date = date.today() - timedelta(days=REPORT_DAYS_BACK)
+        report_date = (date_from_name(os.path.basename(report))
+                       or date.today() - timedelta(days=REPORT_DAYS_BACK))
     pdf_path = pdf_path_for(report, report_date)
     log(f"Report date: {report_date.strftime(DATE_FORMAT)}")
 
@@ -483,11 +531,7 @@ def main(opts):
         log("ERROR: the report is open in another program (Excel?). Close it and run again.")
         return 1
 
-    try:
-        import win32com.client  # noqa: F401
-    except ImportError:
-        log("ERROR: the 'pywin32' package is missing. Install it in a command window with:")
-        log("   py -m pip install pywin32")
+    if not ensure_pywin32():
         return 1
     import pywintypes
 
@@ -553,6 +597,11 @@ if __name__ == "__main__":
     try:
         args = parse_args()
         exit_code = main(args)
+    except RestartNeeded:
+        # A freshly installed package is only loaded by a new Python process
+        env = dict(os.environ, REFRESH_PDF_RESTARTED="1")
+        exit_code = subprocess.call([sys.executable, os.path.abspath(__file__),
+                                     *sys.argv[1:], "--no-pause"], env=env)
     except KeyboardInterrupt:
         log("Stopped by user.")
     except SystemExit:
