@@ -292,8 +292,11 @@ def excel_processes():
     """PIDs of all running EXCEL.EXE processes."""
     try:
         out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq EXCEL.EXE", "/FO", "CSV", "/NH"],
-                             capture_output=True, text=True, timeout=30).stdout
-    except (OSError, subprocess.TimeoutExpired):
+                             capture_output=True, text=True, timeout=30,
+                             # tasklist prints in the console code page (cp866), not UTF-8
+                             encoding="oem" if os.name == "nt" else None,
+                             errors="replace").stdout or ""
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         return []
     pids = []
     for line in out.splitlines():
