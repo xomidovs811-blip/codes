@@ -95,8 +95,12 @@ PDF_FIT = "page"
 PAPER_SIZE = 9          # 9 = A4, 8 = A3
 MARGIN_CM = 0.7         # page margins in centimetres
 
-# Give up waiting for the refresh after this many minutes
+# Give up waiting for the refresh after this many minutes (all connections together)
 REFRESH_TIMEOUT_MINUTES = 30
+
+# True  = if a data connection fails to refresh, stop (no PDF with old data is made)
+# False = only write a warning and continue
+STOP_IF_CONNECTION_FAILS = True
 
 # True = allow macros in the report (only if the report needs them)
 ENABLE_MACROS = False
@@ -396,7 +400,7 @@ class Excel:
         app.Visible = bool(SHOW_EXCEL)
         app.DisplayAlerts = False
         app.AskToUpdateLinks = False
-        app.ScreenUpdating = False
+        app.ScreenUpdating = bool(SHOW_EXCEL)
         app.AutomationSecurity = MSO_SECURITY_LOW if ENABLE_MACROS else MSO_SECURITY_FORCE_DISABLE
 
     def quit(self):
@@ -416,6 +420,10 @@ class Excel:
             pythoncom.CoUninitialize()
         except Exception:
             pass
+
+
+# What Excel is busy with right now (shown by the watchdog's "still ..." lines)
+CURRENT_TASK = {"name": ""}
 
 
 class Watchdog:
@@ -487,20 +495,24 @@ class Watchdog:
             waited = time.time() - started
             if waited - last_note >= 60:
                 last_note = waited
-                log(f"   ... still {self.what} ({waited / 60:.0f} min)")
+                busy = CURRENT_TASK["name"]
+                log(f"   ... still {self.what}" + (f" '{busy}'" if busy else "")
+                    + f" ({waited / 60:.0f} min)")
 
             if not shown and waited >= QUESTION_WINDOW_AFTER_SECONDS:
+                shown = True
                 windows = self._excel_windows()
                 if windows:
-                    shown = True
                     titles = ", ".join(f"'{t}'" for _h, t in windows)
-                    log(f"   Excel is waiting for an answer in a window: {titles}")
-                    log("   >>> The Excel window is now shown on screen. Answer the question")
-                    log("   >>> there (OK / login / privacy level) - the script then continues.")
-                    if self.excel.hwnd:
-                        self._show(self.excel.hwnd)
-                    for hwnd, _t in windows:
-                        self._show(hwnd)
+                    log(f"   Excel shows a window: {titles}")
+                # A hidden Excel also hides its question windows - show Excel on screen
+                if not SHOW_EXCEL and self.excel.hwnd:
+                    log("   >>> Excel is now shown on screen. If it asks a question (login,")
+                    log("   >>> privacy level, OK), answer it - the script then continues.")
+                    log("   >>> If there is no question, Excel is still working - just wait.")
+                    self._show(self.excel.hwnd)
+                for hwnd, _t in windows:
+                    self._show(hwnd)
 
             if waited > REFRESH_TIMEOUT_MINUTES * 60:
                 self.timed_out = True
@@ -534,89 +546,98 @@ def open_workbook(app, path):
     return wb
 
 
-def connection_parts(wb):
-    """The OLEDB / ODBC part of every data connection (Power Query, 1C, SQL...)."""
-    parts = []
+def connection_list(wb):
+    """Every data connection: (name, connection, OLEDB/ODBC part or None)."""
+    result = []
     for i in range(1, wb.Connections.Count + 1):
         conn = wb.Connections(i)
+        part = None
         try:
             if conn.Type == XL_CONN_OLEDB:
-                parts.append((conn.Name, conn.OLEDBConnection))
+                part = conn.OLEDBConnection
             elif conn.Type == XL_CONN_ODBC:
-                parts.append((conn.Name, conn.ODBCConnection))
+                part = conn.ODBCConnection
         except Exception:
-            pass
-    return parts
-
-
-def is_refreshing(part):
-    try:
-        return bool(com_retry(lambda: part.Refreshing))
-    except Exception:
-        return False
+            part = None
+        result.append((conn.Name, conn, part))
+    return result
 
 
 def refresh_workbook(app, wb):
-    parts = connection_parts(wb)
-    log(f"   Data connections found: {len(parts)}")
+    """Refresh every data connection ONE BY ONE (so the log shows which one is
+    slow or fails), then the pivot tables, then recalculate."""
+    import pywintypes
+    conns = connection_list(wb)
+    log(f"   Data connections found: {len(conns)}")
 
-    # Background refresh OFF, so RefreshAll waits for each query to finish.
+    # Background refresh OFF, so each Refresh() waits until that query is finished.
     # (The original settings are put back before saving.)
     original = []
-    for _name, part in parts:
+    for _name, _conn, part in conns:
+        if part is None:
+            continue
         try:
             original.append((part, part.BackgroundQuery))
             part.BackgroundQuery = False
         except Exception:
             pass
 
-    started = datetime.now()
     t0 = time.time()
-    deadline = t0 + REFRESH_TIMEOUT_MINUTES * 60
-    log("   Refresh All ...")
-    com_retry(lambda: wb.RefreshAll())
+    failed = []
     try:
-        com_retry(lambda: app.CalculateUntilAsyncQueriesDone())
-    except Exception:
-        pass
+        for i, (name, conn, _part) in enumerate(conns, 1):
+            CURRENT_TASK["name"] = name
+            log(f"   [{i}/{len(conns)}] {name} ...")
+            t = time.time()
+            try:
+                com_retry(lambda: conn.Refresh())
+                log(f"         OK in {time.time() - t:.0f} s")
+            except pywintypes.com_error as e:
+                failed.append(name)
+                log(f"         ERROR after {time.time() - t:.0f} s: {com_message(e)}")
 
-    # Wait until no connection is refreshing and calculation is finished
-    while True:
-        busy = [name for name, part in parts if is_refreshing(part)]
+        # Pivot tables use the refreshed data - refresh them afterwards
+        CURRENT_TASK["name"] = "pivot tables"
+        pivots = 0
+        for i in range(1, wb.PivotCaches().Count + 1):
+            try:
+                com_retry(lambda: wb.PivotCaches(i).Refresh())
+                pivots += 1
+            except Exception:
+                pass
+        if pivots:
+            log(f"   Pivot tables refreshed: {pivots}")
+
+        CURRENT_TASK["name"] = "calculation"
         try:
-            calculating = com_retry(lambda: app.CalculationState) != XL_CALC_DONE
-        except Exception:
-            calculating = False
-        if not busy and not calculating:
-            break
-        if time.time() > deadline:
-            raise TimeoutError(f"refresh did not finish in {REFRESH_TIMEOUT_MINUTES} min "
-                               f"(still busy: {', '.join(busy) or 'calculation'})")
-        time.sleep(2)
-
-    try:
-        com_retry(lambda: app.Calculate())
-    except Exception:
-        pass
-
-    for part, value in original:
-        try:
-            part.BackgroundQuery = value
+            com_retry(lambda: app.CalculateUntilAsyncQueriesDone())
         except Exception:
             pass
-
-    # Warn about connections that did not get a new refresh date (= probably failed)
-    for name, part in parts:
+        while True:
+            try:
+                if com_retry(lambda: app.CalculationState) == XL_CALC_DONE:
+                    break
+            except Exception:
+                break
+            time.sleep(2)
         try:
-            r = part.RefreshDate
-            refreshed = datetime(r.year, r.month, r.day, r.hour, r.minute, r.second)
-            if refreshed < started - timedelta(minutes=1):
-                log(f"   WARNING: connection '{name}' was not refreshed "
-                    f"(last refresh {refreshed:%d.%m.%Y %H:%M}). Check it in Excel.")
+            com_retry(lambda: app.Calculate())
         except Exception:
             pass
+    finally:
+        CURRENT_TASK["name"] = ""
+        for part, value in original:
+            try:
+                part.BackgroundQuery = value
+            except Exception:
+                pass
 
     log(f"   Refresh finished in {time.time() - t0:.0f} s.")
+    if failed:
+        msg = f"{len(failed)} connection(s) failed to refresh: {', '.join(failed)}"
+        if STOP_IF_CONNECTION_FAILS:
+            raise RuntimeError(msg + ". Open the report, press Refresh All and see the error.")
+        log(f"   WARNING: {msg}")
 
 
 # ------------------------------------------------------------ "Дата" field --
