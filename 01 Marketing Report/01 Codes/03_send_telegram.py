@@ -43,7 +43,7 @@ PDF_DIR = r"D:\audit automation\01 Marketing Report\03 PDF"
 # Telegram bot token (from @BotFather) and the channel's chat id.
 # Keep this file private - anyone with the token can post as your bot.
 TELEGRAM_BOT_TOKEN = ""
-TELEGRAM_CHAT_ID = ""
+TELEGRAM_CHAT_ID = ""      # e.g. "-1004354365533", or a public chat's "@name"
 
 # Message sent with the PDF. {date} = report date (16.12.2026)
 CAPTION_TEMPLATE = (
@@ -247,6 +247,8 @@ def chat_id_variants(chat_id):
     People often mix them up, so the other form is tried too."""
     cid = str(chat_id).strip()
     variants = [cid]
+    if cid.startswith("@") or not cid.lstrip("-").isdigit():
+        return variants          # public @username - nothing to convert
     if cid.startswith("-100") and len(cid) > 5:
         variants.append("-" + cid[4:])
     elif cid.startswith("-") and cid[1:].isdigit():
@@ -307,6 +309,16 @@ def main(opts):
     if not TELEGRAM_BOT_TOKEN:
         log("ERROR: fill in TELEGRAM_BOT_TOKEN at the top of this script.")
         return 1
+
+    # Which bot does the token belong to? (it must be the bot added to the chat)
+    try:
+        me = telegram_call("getMe", {}) or {}
+        log(f"Bot: {me.get('first_name', '')} (@{me.get('username', '?')})  - this bot must be "
+            "an admin of the channel/group.")
+    except TelegramError as e:
+        log(f"ERROR: {e}")
+        return 1
+
     if opts.find_chat:
         return find_chats()
     if not TELEGRAM_CHAT_ID:
