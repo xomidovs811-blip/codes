@@ -1,3 +1,5 @@
 unzip_log.txt
 unzip_log.old.txt
 __pycache__/
+refresh_pdf_log.txt
+refresh_pdf_log.old.txt
