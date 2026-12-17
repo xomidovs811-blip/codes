@@ -259,6 +259,76 @@ def is_file_locked(path):
         return False
 
 
+def excel_processes():
+    """PIDs of all running EXCEL.EXE processes."""
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq EXCEL.EXE", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    pids = []
+    for line in out.splitlines():
+        parts = [x.strip('"') for x in line.split('","')]
+        if len(parts) > 1 and parts[0].lower() == "excel.exe" and parts[1].isdigit():
+            pids.append(int(parts[1]))
+    return pids
+
+
+def has_visible_window(pid):
+    """True if the process shows a window on screen (= an Excel you use yourself)."""
+    try:
+        import win32gui
+        import win32process
+    except ImportError:
+        return True          # cannot check - treat as yours, do not touch it
+    found = []
+
+    def callback(hwnd, _):
+        try:
+            if (win32gui.IsWindowVisible(hwnd)
+                    and win32process.GetWindowThreadProcessId(hwnd)[1] == pid):
+                found.append(hwnd)
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumWindows(callback, None)
+    except Exception:
+        return True
+    return bool(found)
+
+
+def owner_files(path):
+    """Excel's '~$...' lock files that show "file is used by <name>"."""
+    folder, name = os.path.split(path)
+    return [os.path.join(folder, "~$" + name[2:]), os.path.join(folder, "~$" + name)]
+
+
+def free_locked_file(path):
+    """The report is locked. If the lock comes from a HIDDEN Excel left over from
+    an earlier (stuck / crashed) run, close that Excel. Excel windows you have
+    open on screen are never touched. Returns True if the file is free now."""
+    hidden = [pid for pid in excel_processes() if not has_visible_window(pid)]
+    if hidden:
+        log(f"   Found {len(hidden)} hidden Excel left over from an earlier run - closing it.")
+        for pid in hidden:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        time.sleep(3)
+    if is_file_locked(path):
+        return False
+    for owner in owner_files(path):           # stale "used by" note
+        try:
+            if os.path.exists(owner):
+                os.remove(owner)
+        except OSError:
+            pass
+    return True
+
+
 def excel_serial(d):
     """Date as Excel's day number (avoids any time-zone shift when writing)."""
     return (d - date(1899, 12, 30)).days
@@ -808,13 +878,13 @@ def main(opts):
         report_date = date.today() - timedelta(days=REPORT_DAYS_BACK)
     log(f"Report date: {report_date.strftime(DATE_FORMAT)}")
 
-    if is_file_locked(report):
-        log("ERROR: the report is open in another program (Excel?). Close it and run again.")
-        return 1
-
     if not ensure_pywin32():
         return 1
     import pywintypes
+
+    if is_file_locked(report) and not free_locked_file(report):
+        log("ERROR: the report is open in Excel. Close it (save first if needed) and run again.")
+        return 1
 
     if RENAME_REPORT and not opts.no_rename:
         log("0. Renaming the report to the report date ...")
