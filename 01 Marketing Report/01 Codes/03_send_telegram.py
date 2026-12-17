@@ -5,10 +5,12 @@ Step 3 of the Marketing Report: send today's PDF report to the Telegram channel.
   1. Finds the PDF of the report date (today) in
          D:\audit automation\01 Marketing Report\03 PDF
      e.g. "Записы Кол центр за 17-12-2026.pdf"
-  2. Sends it to the Telegram channel with the message:
-         Здравствуйте, коллеги!
+  2. Sends it to the Telegram channel with the message (CAPTION_TEMPLATE):
+         Доброе утро, коллеги!
 
-         Направляем отчёт колл-центра за 17.12.2026.
+         В утреннюю рассылку добавлен новый отчёт.
+
+         Он показывает количество записей на сегодня и на последующие дни ...
   3. Remembers what was sent, so the same PDF is not sent twice by mistake
      (use --force to send it again).
 
@@ -46,11 +48,16 @@ PDF_DIR = r"D:\audit automation\01 Marketing Report\03 PDF"
 TELEGRAM_BOT_TOKEN = ""
 TELEGRAM_CHAT_ID = ""      # e.g. "-1004354365533", or a public chat's "@name"
 
-# Message sent with the PDF. {date} = report date (16.12.2026)
+# Message sent with the PDF (max 1024 characters).
+# You may write {date} anywhere in it - it is replaced with the report date (17.12.2026).
 CAPTION_TEMPLATE = (
-    "Здравствуйте, коллеги!\n"
+    "Доброе утро, коллеги!\n"
     "\n"
-    "Направляем отчёт колл-центра за {date}."
+    "В утреннюю рассылку добавлен новый отчёт.\n"
+    "\n"
+    "Он показывает количество записей на сегодня и на последующие дни "
+    "по каждому направлению, с разбивкой по источникам записи — "
+    "колл-центр и другие каналы."
 )
 
 # Report date = today minus this many days (0 = today, 1 = yesterday)
