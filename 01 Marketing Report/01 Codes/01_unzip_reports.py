@@ -32,6 +32,7 @@ Command line options (all optional):
 """
 
 import argparse
+import json
 import os
 import shutil
 import socket
@@ -104,7 +105,11 @@ def _resolve_log_dir(wanted):
 
 LOG_DIR = _resolve_log_dir(LOG_DIR)
 LOG_FILE = os.path.join(LOG_DIR, "unzip_log.txt")
+# Old versions put this marker file INTO each unzipped folder. Power Query then
+# read it as a report and failed - so it is now kept in LOG_DIR instead.
 MARKER_NAME = ".unzip_info.txt"
+MARKERS_FILE = os.path.join(LOG_DIR, "unzip_done.json")
+DEST_DIR_IN_USE = DEST_DIR
 LOCK_NAME = ".unzip_running.lock"
 LOCK_STALE_HOURS = 6
 TEMP_PREFIX = ".unzip_tmp_"
@@ -438,30 +443,71 @@ def zip_signature(zip_path):
     return f"{st.st_size}|{int(st.st_mtime)}"
 
 
-def read_marker(folder):
+def _load_markers():
     try:
-        with open(long_path(os.path.join(folder, MARKER_NAME)), encoding="utf-8") as f:
-            return f.read().strip()
-    except OSError:
-        return None
+        with open(MARKERS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_markers(markers):
+    tmp = MARKERS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(markers, f, ensure_ascii=False, indent=1, sort_keys=True)
+    os.replace(tmp, MARKERS_FILE)
+
+
+def _marker_key(folder):
+    return os.path.normcase(os.path.relpath(folder, DEST_DIR_IN_USE))
+
+
+def read_marker(folder):
+    """Signature of the zip this folder was made from (None = not known)."""
+    return _load_markers().get(_marker_key(folder))
 
 
 def write_marker(folder, signature):
-    path = long_path(os.path.join(folder, MARKER_NAME))
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(signature)
-    if IS_WINDOWS:  # hide the marker in Windows Explorer
+    markers = _load_markers()
+    markers[_marker_key(folder)] = signature
+    _save_markers(markers)
+
+
+def move_old_markers(dest_dir):
+    """Take the marker files that old versions put INTO the unzipped folders
+    (Power Query read them as reports and got stuck), remember their content
+    in LOG_DIR and delete them."""
+    markers = _load_markers()
+    moved = 0
+    for root, _dirs, files in os.walk(long_path(dest_dir)):
+        if MARKER_NAME not in files:
+            continue
+        path = os.path.join(root, MARKER_NAME)
         try:
-            import ctypes
-            ctypes.windll.kernel32.SetFileAttributesW(path, 0x02)
-        except Exception:
-            pass
+            with open(path, encoding="utf-8") as f:
+                signature = f.read().strip()
+            folder = root[4:] if root.startswith("\\\\?\\") else root
+            markers.setdefault(_marker_key(folder), signature)
+            if IS_WINDOWS:
+                try:
+                    import ctypes
+                    ctypes.windll.kernel32.SetFileAttributesW(path, 0x80)   # NORMAL
+                except Exception:
+                    pass
+            os.remove(path)
+            moved += 1
+        except OSError as e:
+            log(f"   Could not remove old marker {path}: {e}")
+    if moved:
+        _save_markers(markers)
+        log(f"Removed {moved} old marker file(s) '{MARKER_NAME}' from the unzipped folders "
+            "(they confused Power Query).")
 
 
 # -------------------------------------------------------------- lock file --
 def acquire_lock(dest_dir):
     """Prevent two copies of the script from working at the same time."""
-    lock = os.path.join(dest_dir, LOCK_NAME)
+    lock = os.path.join(LOG_DIR, LOCK_NAME)
     try:
         if os.path.exists(lock) and time.time() - os.path.getmtime(lock) > LOCK_STALE_HOURS * 3600:
             os.remove(lock)  # left over from a crashed run
@@ -547,7 +593,6 @@ def process_zip(rel_name, source_dir, dest_dir, temp_dir, opts):
             count = extract_zip(local_zip, partial_dir)
             if FLATTEN_SINGLE_FOLDER:
                 flatten_single_folder(partial_dir)
-            write_marker(partial_dir, signature)
         except Exception:
             remove_tree(partial_dir, ignore_errors=True)
             raise
@@ -570,6 +615,7 @@ def process_zip(rel_name, source_dir, dest_dir, temp_dir, opts):
     os.makedirs(long_path(os.path.dirname(target_dir)), exist_ok=True)
     os.rename(long_path(partial_dir), long_path(target_dir))
     remove_tree(old_dir, ignore_errors=True)
+    write_marker(target_dir, signature)
 
     log(f"OK: {rel_name}  ->  {target_dir}  ({count} files, {human_size(need)})")
 
@@ -606,10 +652,12 @@ def main(opts):
         log(f"ERROR: cannot create destination folder: {e}")
         return 1
 
+    global DEST_DIR_IN_USE
+    DEST_DIR_IN_USE = dest_dir
     lock = acquire_lock(dest_dir)
     if not lock:
         log("Another copy of this script is already running - exiting.")
-        log(f"(If that is not true, delete the file {os.path.join(dest_dir, LOCK_NAME)})")
+        log(f"(If that is not true, delete the file {os.path.join(LOG_DIR, LOCK_NAME)})")
         return 1
 
     started = time.time()
@@ -617,6 +665,13 @@ def main(opts):
     errors = []
     try:
         cleanup_leftovers(dest_dir)
+        old_lock = os.path.join(dest_dir, LOCK_NAME)     # left by old versions
+        if os.path.exists(old_lock):
+            try:
+                os.remove(old_lock)
+            except OSError:
+                pass
+        move_old_markers(dest_dir)
 
         zips = with_retries(lambda: find_zips(source_dir), "Listing server folder")
         if not zips:
@@ -624,7 +679,7 @@ def main(opts):
             return 0
         log(f"Found {len(zips)} zip file(s)")
 
-        with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX, dir=dest_dir) as temp_dir:
+        with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX, dir=LOG_DIR) as temp_dir:
             for i, rel_name in enumerate(zips, 1):
                 print(f"[{i}/{len(zips)}] ", end="")
                 try:
