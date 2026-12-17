@@ -3,3 +3,6 @@ unzip_log.old.txt
 __pycache__/
 refresh_pdf_log.txt
 refresh_pdf_log.old.txt
+telegram_log.txt
+telegram_log.old.txt
+telegram_sent.txt
