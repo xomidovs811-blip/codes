@@ -32,7 +32,9 @@ Command line options (all optional):
   --no-date          do not change the "Дата" field
   --no-refresh       do not refresh, only make the PDF
   --no-pdf           only update and save, no PDF
-  --show             show the Excel window while working
+  --show             show the Excel window while working (default)
+  --hidden           Excel works hidden
+  --one-by-one       refresh the connections one by one (to find a problem)
   --no-pause         do not wait for Enter at the end (for Task Scheduler)
 """
 
@@ -98,6 +100,12 @@ MARGIN_CM = 0.7         # page margins in centimetres
 # Give up waiting for the refresh after this many minutes (all connections together)
 REFRESH_TIMEOUT_MINUTES = 30
 
+# How to refresh:
+#   "all"        = like pressing Data -> Refresh All yourself (recommended)
+#   "one_by_one" = each connection separately, one after another (slower; only
+#                  to find out which connection is the problem)
+REFRESH_MODE = "all"
+
 # True  = if a data connection fails to refresh, stop (no PDF with old data is made)
 # False = only write a warning and continue
 STOP_IF_CONNECTION_FAILS = True
@@ -105,11 +113,12 @@ STOP_IF_CONNECTION_FAILS = True
 # True = allow macros in the report (only if the report needs them)
 ENABLE_MACROS = False
 
-# True  = show the Excel window while the script works (you see what happens)
-# False = Excel works hidden. If Excel stops with a question window (login,
-#         "privacy levels"...), the script shows that window to you after
-#         QUESTION_WINDOW_AFTER_SECONDS so you can answer it.
-SHOW_EXCEL = False
+# True  = Excel window is shown while the script works - Excel then works exactly
+#         like when you do it by hand (recommended: Power Query can get stuck in a
+#         hidden Excel). Do not close that window - the script closes it at the end.
+# False = Excel works hidden. If it gets stuck, the script shows it after
+#         QUESTION_WINDOW_AFTER_SECONDS so you can see / answer its question.
+SHOW_EXCEL = True
 QUESTION_WINDOW_AFTER_SECONDS = 60
 
 # True = wait for Enter at the end (useful when you double-click the script)
@@ -402,6 +411,19 @@ class Excel:
         app.AskToUpdateLinks = False
         app.ScreenUpdating = bool(SHOW_EXCEL)
         app.AutomationSecurity = MSO_SECURITY_LOW if ENABLE_MACROS else MSO_SECURITY_FORCE_DISABLE
+        if SHOW_EXCEL:
+            try:
+                app.WindowState = -4140      # minimized - visible in the taskbar, not in the way
+            except Exception:
+                pass
+
+    def describe(self):
+        """'Excel 16.0, 64-bit' - 32-bit Excel can run out of memory on big queries."""
+        try:
+            bits = "32-bit" if "(x86)" in str(self.app.Path) else "64-bit"
+            return f"Excel {self.app.Version}, {bits}"
+        except Exception:
+            return "Excel"
 
     def quit(self):
         try:
@@ -493,7 +515,7 @@ class Watchdog:
         last_note = 0
         while not self.stop_event.wait(5):
             waited = time.time() - started
-            if waited - last_note >= 60:
+            if waited - last_note >= 60 and REFRESH_MODE == "one_by_one":
                 last_note = waited
                 busy = CURRENT_TASK["name"]
                 log(f"   ... still {self.what}" + (f" '{busy}'" if busy else "")
@@ -570,6 +592,135 @@ def connection_list(wb):
 
 
 def refresh_workbook(app, wb):
+    if REFRESH_MODE == "one_by_one":
+        return refresh_one_by_one(app, wb)
+    return refresh_all(app, wb)
+
+
+def _check_excel_alive(e, what):
+    if e.hresult in EXCEL_GONE:
+        raise RuntimeError(f"Excel was closed (or crashed) while {what}. Do not close the "
+                           "Excel window while the script works. If nobody closed it, Excel "
+                           "probably ran out of memory - see the Excel version line above.")
+
+
+def _refresh_dates(conns):
+    dates = {}
+    for name, _conn, part in conns:
+        try:
+            r = part.RefreshDate
+            dates[name] = datetime(r.year, r.month, r.day, r.hour, r.minute, r.second)
+        except Exception:
+            dates[name] = None
+    return dates
+
+
+def _finish_refresh(app, wb):
+    """Pivot tables (they use the refreshed data) and final calculation."""
+    CURRENT_TASK["name"] = "pivot tables"
+    pivots = 0
+    try:
+        count = wb.PivotCaches().Count
+    except Exception:
+        count = 0
+    for i in range(1, count + 1):
+        try:
+            com_retry(lambda: wb.PivotCaches(i).Refresh())
+            pivots += 1
+        except Exception:
+            pass
+    if pivots:
+        log(f"   Pivot tables refreshed: {pivots}")
+    CURRENT_TASK["name"] = "calculation"
+    for _ in range(600):
+        try:
+            if com_retry(lambda: app.CalculationState) == XL_CALC_DONE:
+                break
+        except Exception:
+            break
+        time.sleep(1)
+    try:
+        com_retry(lambda: app.Calculate())
+    except Exception:
+        pass
+    CURRENT_TASK["name"] = ""
+
+
+def refresh_all(app, wb):
+    """Exactly like pressing Data -> Refresh All: queries run in the background
+    as usual, the script waits until every one of them is finished."""
+    import pywintypes
+    conns = connection_list(wb)
+    log(f"   Data connections found: {len(conns)}")
+    skipped = []
+    for name, conn, _part in conns:
+        try:
+            if not conn.RefreshWithRefreshAll:
+                skipped.append(name)
+        except Exception:
+            pass
+    if skipped:
+        log(f"   Not part of Refresh All (set in Excel): {', '.join(skipped)}")
+    conns = [c for c in conns if c[0] not in skipped]
+    before = _refresh_dates(conns)
+    started = datetime.now()
+    t0 = time.time()
+    deadline = t0 + REFRESH_TIMEOUT_MINUTES * 60
+
+    log("   Refresh All ...")
+    CURRENT_TASK["name"] = "Refresh All"
+    try:
+        com_retry(lambda: wb.RefreshAll())
+    except pywintypes.com_error as e:
+        _check_excel_alive(e, "starting Refresh All")
+        raise
+
+    # Wait: no connection refreshing and calculation done, twice in a row
+    idle_in_row = 0
+    last_note = time.time()
+    time.sleep(3)
+    while True:
+        try:
+            busy = [name for name, _c, part in conns
+                    if part is not None and com_retry(lambda: part.Refreshing)]
+            calculating = com_retry(lambda: app.CalculationState) != XL_CALC_DONE
+        except pywintypes.com_error as e:
+            _check_excel_alive(e, "refreshing")
+            raise
+        if busy:
+            CURRENT_TASK["name"] = ", ".join(busy)
+        idle_in_row = idle_in_row + 1 if not busy and not calculating else 0
+        if idle_in_row >= 2:
+            break
+        if time.time() - last_note >= 60:
+            last_note = time.time()
+            log(f"   ... {len(busy)} of {len(conns)} still refreshing: {', '.join(busy) or 'calculation'}"
+                f" ({(time.time() - t0) / 60:.0f} min)")
+        if time.time() > deadline:
+            raise TimeoutError(f"refresh did not finish in {REFRESH_TIMEOUT_MINUTES} min "
+                               f"(still busy: {', '.join(busy) or 'calculation'})")
+        time.sleep(2)
+
+    _finish_refresh(app, wb)
+    log(f"   Refresh finished in {time.time() - t0:.0f} s.")
+
+    # Which connections did NOT get a new refresh time (= failed)?
+    after = _refresh_dates(conns)
+    failed = []
+    for name, _c, part in conns:
+        new = after.get(name)
+        if part is None or new is None:
+            continue
+        if new < started - timedelta(minutes=1) or new == before.get(name):
+            failed.append(name)
+    # Only a warning: some connections (e.g. "connection only" queries) do not
+    # update their refresh time even when everything is fine.
+    for name in failed:
+        log(f"   WARNING: '{name}' shows no new refresh time (last {after[name]:%d.%m.%Y %H:%M}) "
+            "- check this query in Excel if the report looks wrong.")
+
+
+def refresh_one_by_one(app, wb):
     """Refresh every data connection ONE BY ONE (so the log shows which one is
     slow or fails), then the pivot tables, then recalculate."""
     import pywintypes
@@ -891,9 +1042,13 @@ def ensure_pywin32():
 
 # -------------------------------------------------------------------- main --
 def main(opts):
-    global SHOW_EXCEL
+    global SHOW_EXCEL, REFRESH_MODE
     if getattr(opts, "show", False):
         SHOW_EXCEL = True
+    if getattr(opts, "hidden", False):
+        SHOW_EXCEL = False
+    if getattr(opts, "one_by_one", False):
+        REFRESH_MODE = "one_by_one"
     rotate_log()
     log("=" * 60)
     log("Start: update report and make PDF")
@@ -951,6 +1106,8 @@ def main(opts):
     try:
         log("1. Opening the report in Excel ...")
         excel = Excel()
+        log(f"   {excel.describe()}, window {'shown' if SHOW_EXCEL else 'hidden'}, "
+            f"refresh mode '{REFRESH_MODE}'")
         wb = open_workbook(excel.app, report)
 
         report_sheet = None
@@ -1016,6 +1173,8 @@ def parse_args():
     p.add_argument("--no-refresh", action="store_true", help="do not refresh, only make the PDF")
     p.add_argument("--no-pdf", action="store_true", help="only update and save")
     p.add_argument("--show", action="store_true", help="show the Excel window while working")
+    p.add_argument("--hidden", action="store_true", help="Excel works hidden")
+    p.add_argument("--one-by-one", action="store_true", help="refresh connections one by one")
     p.add_argument("--no-pause", action="store_true", help="do not wait for Enter at the end")
     return p.parse_args()
 
