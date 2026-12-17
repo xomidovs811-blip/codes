@@ -8,7 +8,7 @@ Step 3 of the Marketing Report: send yesterday's PDF report to the Telegram chan
   2. Sends it to the Telegram channel with the message:
          Здравствуйте, коллеги!
 
-         Колл-центр бўйича 16.12.2026 кунги ҳисобот юборилмоқда.
+         Направляем отчёт колл-центра за 16.12.2026.
   3. Remembers what was sent, so the same PDF is not sent twice by mistake
      (use --force to send it again).
 
@@ -48,7 +48,7 @@ TELEGRAM_CHAT_ID = ""
 CAPTION_TEMPLATE = (
     "Здравствуйте, коллеги!\n"
     "\n"
-    "Колл-центр бўйича {date} кунги ҳисобот юборилмоқда."
+    "Направляем отчёт колл-центра за {date}."
 )
 
 # Report date = today minus this many days (1 = yesterday)
@@ -250,7 +250,7 @@ def main(opts):
         log("Sending a test message ...")
         try:
             telegram_call("sendMessage", {"chat_id": TELEGRAM_CHAT_ID,
-                                          "text": "Тест: бот ишлаяпти ✅"})
+                                          "text": "Тест: бот работает ✅"})
         except TelegramError as e:
             log(f"ERROR: {e}")
             return 1
