@@ -32,6 +32,7 @@ Command line options (all optional):
   --no-date          do not change the "Дата" field
   --no-refresh       do not refresh, only make the PDF
   --no-pdf           only update and save, no PDF
+  --show             show the Excel window while working
   --no-pause         do not wait for Enter at the end (for Task Scheduler)
 """
 
@@ -40,6 +41,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from datetime import date, datetime, timedelta
@@ -98,6 +100,13 @@ REFRESH_TIMEOUT_MINUTES = 30
 
 # True = allow macros in the report (only if the report needs them)
 ENABLE_MACROS = False
+
+# True  = show the Excel window while the script works (you see what happens)
+# False = Excel works hidden. If Excel stops with a question window (login,
+#         "privacy levels"...), the script shows that window to you after
+#         QUESTION_WINDOW_AFTER_SECONDS so you can answer it.
+SHOW_EXCEL = False
+QUESTION_WINDOW_AFTER_SECONDS = 60
 
 # True = wait for Enter at the end (useful when you double-click the script)
 PAUSE_AT_END = True
@@ -290,13 +299,15 @@ class Excel:
         pythoncom.CoInitialize()
         self.app = win32com.client.DispatchEx("Excel.Application")
         self.pid = None
+        self.hwnd = None
         try:
             import win32process
-            self.pid = win32process.GetWindowThreadProcessId(self.app.Hwnd)[1]
+            self.hwnd = self.app.Hwnd
+            self.pid = win32process.GetWindowThreadProcessId(self.hwnd)[1]
         except Exception:
             pass
         app = self.app
-        app.Visible = False
+        app.Visible = bool(SHOW_EXCEL)
         app.DisplayAlerts = False
         app.AskToUpdateLinks = False
         app.ScreenUpdating = False
@@ -319,6 +330,101 @@ class Excel:
             pythoncom.CoUninitialize()
         except Exception:
             pass
+
+
+class Watchdog:
+    """Watches Excel while it works (from a separate thread, without COM).
+
+    * every minute it writes "still working ..." so you know it is alive
+    * if Excel is stuck on a question window (login, privacy levels, ...),
+      it shows that window and the Excel window on screen so you can answer
+    * after REFRESH_TIMEOUT_MINUTES it closes Excel, so the script never
+      hangs forever
+    """
+
+    def __init__(self, excel, what):
+        self.excel = excel
+        self.what = what
+        self.stop_event = threading.Event()
+        self.timed_out = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop_event.set()
+        self.thread.join(timeout=5)
+        return False
+
+    def _excel_windows(self):
+        """Visible windows of our Excel, except its main window: question windows."""
+        try:
+            import win32gui
+            import win32process
+        except ImportError:
+            return []
+        found = []
+
+        def callback(hwnd, _):
+            try:
+                if (hwnd != self.excel.hwnd and win32gui.IsWindowVisible(hwnd)
+                        and win32process.GetWindowThreadProcessId(hwnd)[1] == self.excel.pid):
+                    title = win32gui.GetWindowText(hwnd).strip()
+                    if title:
+                        found.append((hwnd, title))
+            except Exception:
+                pass
+            return True
+
+        try:
+            win32gui.EnumWindows(callback, None)
+        except Exception:
+            pass
+        return found
+
+    def _show(self, hwnd):
+        try:
+            import win32gui
+            win32gui.ShowWindow(hwnd, 5)          # SW_SHOW
+            win32gui.ShowWindow(hwnd, 9)          # SW_RESTORE
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+    def _run(self):
+        started = time.time()
+        shown = False
+        last_note = 0
+        while not self.stop_event.wait(5):
+            waited = time.time() - started
+            if waited - last_note >= 60:
+                last_note = waited
+                log(f"   ... still {self.what} ({waited / 60:.0f} min)")
+
+            if not shown and waited >= QUESTION_WINDOW_AFTER_SECONDS:
+                windows = self._excel_windows()
+                if windows:
+                    shown = True
+                    titles = ", ".join(f"'{t}'" for _h, t in windows)
+                    log(f"   Excel is waiting for an answer in a window: {titles}")
+                    log("   >>> The Excel window is now shown on screen. Answer the question")
+                    log("   >>> there (OK / login / privacy level) - the script then continues.")
+                    if self.excel.hwnd:
+                        self._show(self.excel.hwnd)
+                    for hwnd, _t in windows:
+                        self._show(hwnd)
+
+            if waited > REFRESH_TIMEOUT_MINUTES * 60:
+                self.timed_out = True
+                log(f"   Excel did not finish in {REFRESH_TIMEOUT_MINUTES} min - closing Excel.")
+                if self.excel.pid:
+                    try:
+                        os.kill(self.excel.pid, 9)
+                    except OSError:
+                        pass
+                return
 
 
 # --------------------------------------------------------- open / refresh --
@@ -667,6 +773,9 @@ def ensure_pywin32():
 
 # -------------------------------------------------------------------- main --
 def main(opts):
+    global SHOW_EXCEL
+    if getattr(opts, "show", False):
+        SHOW_EXCEL = True
     rotate_log()
     log("=" * 60)
     log("Start: update report and make PDF")
@@ -736,7 +845,16 @@ def main(opts):
 
         if not opts.no_refresh:
             log("3. Refreshing data ...")
-            refresh_workbook(excel.app, wb)
+            with Watchdog(excel, "refreshing") as dog:
+                try:
+                    refresh_workbook(excel.app, wb)
+                except Exception:
+                    if dog.timed_out:
+                        raise TimeoutError(
+                            f"refresh did not finish in {REFRESH_TIMEOUT_MINUTES} min. Open the "
+                            "report yourself, press Refresh All and see which question or "
+                            "error Excel shows.")
+                    raise
         else:
             log("3. Refresh skipped (--no-refresh).")
 
@@ -779,6 +897,7 @@ def parse_args():
     p.add_argument("--no-date", action="store_true", help="do not change the 'Дата' field")
     p.add_argument("--no-refresh", action="store_true", help="do not refresh, only make the PDF")
     p.add_argument("--no-pdf", action="store_true", help="only update and save")
+    p.add_argument("--show", action="store_true", help="show the Excel window while working")
     p.add_argument("--no-pause", action="store_true", help="do not wait for Enter at the end")
     return p.parse_args()
 
