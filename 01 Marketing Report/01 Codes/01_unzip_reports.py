@@ -84,10 +84,26 @@ PAUSE_AT_END = True
 
 # Log file is renamed to unzip_log.old.txt when it grows bigger than this
 MAX_LOG_SIZE_MB = 5
+# All log files go into this folder
+LOG_DIR = r"D:\audit automation\01 Marketing Report\01 Codes\00_Logs"
 # ============================================================
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_FILE = os.path.join(SCRIPT_DIR, "unzip_log.txt")
+
+def _resolve_log_dir(wanted):
+    """Use LOG_DIR; if it cannot be created, use a 00_Logs folder next to the script."""
+    for d in (wanted, os.path.join(SCRIPT_DIR, "00_Logs")):
+        if d and os.path.isabs(d):
+            try:
+                os.makedirs(d, exist_ok=True)
+                return d
+            except OSError:
+                pass
+    return SCRIPT_DIR
+
+
+LOG_DIR = _resolve_log_dir(LOG_DIR)
+LOG_FILE = os.path.join(LOG_DIR, "unzip_log.txt")
 MARKER_NAME = ".unzip_info.txt"
 LOCK_NAME = ".unzip_running.lock"
 LOCK_STALE_HOURS = 6
@@ -106,7 +122,7 @@ except Exception:
 def rotate_log():
     try:
         if os.path.getsize(LOG_FILE) > MAX_LOG_SIZE_MB * 1024 * 1024:
-            old = os.path.join(SCRIPT_DIR, "unzip_log.old.txt")
+            old = os.path.join(LOG_DIR, "unzip_log.old.txt")
             if os.path.exists(old):
                 os.remove(old)
             os.rename(LOG_FILE, old)
