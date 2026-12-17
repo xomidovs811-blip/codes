@@ -4,7 +4,9 @@ Step 2 of the Marketing Report: update the latest Excel report and save it as PD
 
   1. Finds the LAST (newest) Excel file in
          D:\audit automation\01 Marketing Report\02 Reports
-  2. Opens it in Excel (hidden), with editing allowed
+  2. Renames it to yesterday's date, e.g.
+         "Записы Кол центр за 15-12-2026.xlsx" -> "Записы Кол центр за 16-12-2026.xlsx"
+     and opens it in Excel (hidden), with editing allowed
      ("Разрешить редактирование" - the Protected View / "blocked file" mark
      is removed automatically).
   3. Writes YESTERDAY's date into the "Дата" field (the cell to the right of
@@ -12,12 +14,10 @@ Step 2 of the Marketing Report: update the latest Excel report and save it as PD
   4. Data -> Refresh All, and waits until every query / connection / pivot
      table has finished refreshing and Excel has finished calculating.
   5. Saves the file.
-  6. Makes a LANDSCAPE PDF of only the report table (the area with data on
-     the report sheet - no empty cells, no other sheets), the whole table on
-     one page, in
+  6. Makes a LANDSCAPE PDF of only the "Таблица" sheet (only the area with
+     data - no empty cells, no other sheets), the whole table on one page, in
          D:\audit automation\01 Marketing Report\03 PDF
-     The PDF gets the report's file name with the report date, e.g.
-         "Записы Кол центр за 15-12-2026.xlsx" -> "Записы Кол центр за 16-12-2026.pdf"
+     named like the renamed report: "Записы Кол центр за 16-12-2026.pdf"
   7. Closes the file and Excel.
 
 The page settings used for the PDF are NOT saved into the Excel file.
@@ -28,6 +28,7 @@ Needs: Windows, Microsoft Excel, Python 3 and the "pywin32" package
 Command line options (all optional):
   --file PATH        use this Excel file instead of the newest one
   --date DD.MM.YYYY  report date to write into "Дата" (default: yesterday)
+  --no-rename        do not rename the Excel file
   --no-date          do not change the "Дата" field
   --no-refresh       do not refresh, only make the PDF
   --no-pdf           only update and save, no PDF
@@ -60,16 +61,22 @@ DATE_LABEL = "Дата"
 # Or give the exact cell, e.g. "C2" or "Отчет!C2". Empty = find it by DATE_LABEL.
 DATE_CELL = ""
 
-# PDF file name. {name} = Excel file name without extension, {date} = report date.
-# If the Excel file name already has a date in it (like "за 15-12-2026"),
-# that date is replaced with the report date instead.
+# True = rename the Excel file to the report date before opening it
+#        ("... за 15-12-2026.xlsx" -> "... за 16-12-2026.xlsx")
+RENAME_REPORT = True
+
+# File name (Excel and PDF) when the name has NO date in it yet:
+# {name} = file name without extension, {date} = report date.
+# If the name already has a date (like "за 15-12-2026"), that date is
+# replaced with the report date instead.
 PDF_NAME_TEMPLATE = "{name} {date}"
 
-# Which sheets go into the PDF.
-#   []                 = only the report sheet (the one with the "Дата" field)
-#   ["Отчет"]          = this sheet
-#   ["Отчет", "Итоги"] = these sheets, in the workbook's order
-PDF_SHEETS = []
+# Which sheets go into the PDF (if none of them is found, the sheet with the
+# "Дата" field is used).
+#   ["Таблица"]            = only this sheet
+#   ["Таблица", "Итоги"]   = these sheets, in the workbook's order
+#   []                     = the sheet with the "Дата" field
+PDF_SHEETS = ["Таблица"]
 
 # True  = PDF shows only the area with data (the table, as on screen)
 # False = use the sheet's own print area / everything Excel would print
@@ -194,20 +201,42 @@ def unblock_file(path):
         pass
 
 
-def pdf_path_for(report_path, report_date):
-    """'Записы Кол центр за 15-12-2026.xlsx' + 16.12.2026 -> '...за 16-12-2026.pdf'"""
-    name = os.path.splitext(os.path.basename(report_path))[0].strip()
+def name_with_date(name, report_date):
+    """'Записы Кол центр за 15-12-2026' + 16.12.2026 -> 'Записы Кол центр за 16-12-2026'
+    (a name without a date gets the date added at the end)."""
     matches = [m for m in _DATE_IN_NAME.finditer(name) if date_from_name(m.group(0))]
     if matches:
         m = matches[-1]
         sep = m.group(2)
         new_date = sep.join([f"{report_date.day:02d}", f"{report_date.month:02d}",
                              str(report_date.year)])
-        file_name = name[:m.start()] + new_date + name[m.end():]
+        new_name = name[:m.start()] + new_date + name[m.end():]
     else:
-        file_name = PDF_NAME_TEMPLATE.format(name=name, date=report_date.strftime(DATE_FORMAT))
-    file_name = "".join("_" if c in '<>:"/\\|?*' else c for c in file_name).strip(" .")
-    return os.path.join(PDF_DIR, file_name + ".pdf")
+        new_name = PDF_NAME_TEMPLATE.format(name=name, date=report_date.strftime(DATE_FORMAT))
+    return "".join("_" if c in '<>:"/\\|?*' else c for c in new_name).strip(" .")
+
+
+def pdf_path_for(report_path, report_date):
+    name = os.path.splitext(os.path.basename(report_path))[0].strip()
+    return os.path.join(PDF_DIR, name_with_date(name, report_date) + ".pdf")
+
+
+def rename_to_report_date(report_path, report_date):
+    """Rename the Excel file to the report date. Returns the new path."""
+    folder = os.path.dirname(report_path)
+    name, ext = os.path.splitext(os.path.basename(report_path))
+    new_path = os.path.join(folder, name_with_date(name.strip(), report_date) + ext)
+    if os.path.normcase(new_path) == os.path.normcase(report_path):
+        log("   File name already has the report date - not renamed.")
+        return report_path
+    if os.path.exists(new_path):
+        raise RuntimeError(f"cannot rename - a file with this name already exists: {new_path}")
+    try:
+        os.rename(report_path, new_path)
+    except OSError as e:
+        raise RuntimeError(f"cannot rename the file (is it open?): {e}")
+    log(f"   Renamed: {os.path.basename(report_path)}  ->  {os.path.basename(new_path)}")
+    return new_path
 
 
 def is_file_locked(path):
@@ -414,8 +443,17 @@ def find_date_cell(wb):
         return sheet, sheet.Range(address)
 
     # Search the active sheet first, then the other visible sheets
-    sheets = [wb.ActiveSheet] + [s for s in all_sheets(wb)
-                                 if s.Name != wb.ActiveSheet.Name and s.Visible == XL_SHEET_VISIBLE]
+    # Search the PDF sheet ("Таблица") first, then the active sheet, then the rest
+    wanted = [n.strip().lower() for n in PDF_SHEETS]
+    others = [s for s in all_sheets(wb) if s.Visible == XL_SHEET_VISIBLE]
+    sheets = ([s for s in others if s.Name.strip().lower() in wanted]
+              + [wb.ActiveSheet] + others)
+    seen, unique = set(), []
+    for s in sheets:
+        if s.Name not in seen:
+            seen.add(s.Name)
+            unique.append(s)
+    sheets = unique
     # 1st try: a cell that is exactly "Дата"; 2nd try: a cell containing it ("Дата:")
     for look_at in (XL_WHOLE, XL_PART):
         for sheet in sheets:
@@ -500,10 +538,12 @@ def choose_sheets(wb, report_sheet):
         for n in PDF_SHEETS:
             if n.strip().lower() not in found:
                 log(f"   WARNING: sheet '{n}' not found in the report.")
-    elif report_sheet is not None:
-        chosen = [report_sheet]
     else:
-        chosen = [wb.ActiveSheet]
+        chosen = []
+    if not chosen:
+        chosen = [report_sheet if report_sheet is not None else wb.ActiveSheet]
+        if PDF_SHEETS:
+            log(f"   Using sheet '{chosen[0].Name}' instead.")
     if not chosen:
         raise RuntimeError("no sheets to put into the PDF - check PDF_SHEETS in the settings.")
     return chosen
@@ -657,7 +697,6 @@ def main(opts):
             return 1
     else:
         report_date = date.today() - timedelta(days=REPORT_DAYS_BACK)
-    pdf_path = pdf_path_for(report, report_date)
     log(f"Report date: {report_date.strftime(DATE_FORMAT)}")
 
     if is_file_locked(report):
@@ -667,6 +706,15 @@ def main(opts):
     if not ensure_pywin32():
         return 1
     import pywintypes
+
+    if RENAME_REPORT and not opts.no_rename:
+        log("0. Renaming the report to the report date ...")
+        try:
+            report = rename_to_report_date(report, report_date)
+        except RuntimeError as e:
+            log(f"ERROR: {e}")
+            return 1
+    pdf_path = pdf_path_for(report, report_date)
 
     unblock_file(report)
 
@@ -727,6 +775,7 @@ def parse_args():
     p = argparse.ArgumentParser(description="Update the latest marketing report and save it as PDF.")
     p.add_argument("--file", help="Excel file to use (default: newest file in 02 Reports)")
     p.add_argument("--date", help="report date DD.MM.YYYY (default: yesterday)")
+    p.add_argument("--no-rename", action="store_true", help="do not rename the Excel file")
     p.add_argument("--no-date", action="store_true", help="do not change the 'Дата' field")
     p.add_argument("--no-refresh", action="store_true", help="do not refresh, only make the PDF")
     p.add_argument("--no-pdf", action="store_true", help="only update and save")
