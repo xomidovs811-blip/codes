@@ -21,6 +21,7 @@ Command line options (all optional):
   --date DD.MM.YYYY  send the PDF of this date (default: yesterday)
   --force            send again even if it was already sent
   --test             only send a short test message (checks token / chat id)
+  --find-chat        show the chats (and their ids) the bot can see
   --no-pause         do not wait for Enter at the end (for Task Scheduler)
 """
 
@@ -156,7 +157,9 @@ def remember_sent(path):
 
 # --------------------------------------------------------------- Telegram --
 class TelegramError(Exception):
-    pass
+    def __init__(self, message, chat_not_found=False):
+        super().__init__(message)
+        self.chat_not_found = chat_not_found
 
 
 def _multipart(fields, file_field=None, file_path=None):
@@ -185,8 +188,9 @@ def explain_error(code, description):
     if code == 401 or "unauthorized" in d:
         return "the bot token is wrong (check TELEGRAM_BOT_TOKEN)."
     if "chat not found" in d:
-        return ("chat not found - check TELEGRAM_CHAT_ID, and that the bot was added "
-                "to the channel.")
+        return ("chat not found. Add the bot to the channel/group as ADMIN, write any "
+                "message there, then run:  03_send_telegram.bat --find-chat  "
+                "to see the correct chat id.")
     if code == 403 or "not enough rights" in d or "bot is not a member" in d:
         return ("the bot cannot post in this channel - add the bot to the channel as "
                 "ADMIN with the right 'Post messages'.")
@@ -207,7 +211,8 @@ def telegram_call(method, fields, file_field=None, file_path=None):
                 answer = json.loads(response.read().decode("utf-8"))
             if answer.get("ok"):
                 return answer.get("result")
-            raise TelegramError(explain_error(answer.get("error_code"), answer.get("description")))
+            raise TelegramError(explain_error(answer.get("error_code"), answer.get("description")),
+                                "chat not found" in (answer.get("description") or "").lower())
 
         except urllib.error.HTTPError as e:
             try:
@@ -223,7 +228,8 @@ def telegram_call(method, fields, file_field=None, file_path=None):
                 log(f"   Telegram server error {e.code}, retry in {RETRY_WAIT_SECONDS} s ...")
                 time.sleep(RETRY_WAIT_SECONDS)
                 continue
-            raise TelegramError(explain_error(e.code, answer.get("description")))
+            raise TelegramError(explain_error(e.code, answer.get("description")),
+                                "chat not found" in (answer.get("description") or "").lower())
 
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
             if attempt < SEND_RETRIES:
@@ -236,21 +242,82 @@ def telegram_call(method, fields, file_field=None, file_path=None):
                                 "on the company network).")
 
 
+def chat_id_variants(chat_id):
+    """Groups have ids like -4354365533, channels and supergroups -1004354365533.
+    People often mix them up, so the other form is tried too."""
+    cid = str(chat_id).strip()
+    variants = [cid]
+    if cid.startswith("-100") and len(cid) > 5:
+        variants.append("-" + cid[4:])
+    elif cid.startswith("-") and cid[1:].isdigit():
+        variants.append("-100" + cid[1:])
+    return variants
+
+
+def send_to_chat(method, fields, file_field=None, file_path=None):
+    """Send to TELEGRAM_CHAT_ID; on 'chat not found' try the other id form."""
+    variants = chat_id_variants(TELEGRAM_CHAT_ID)
+    for i, cid in enumerate(variants):
+        try:
+            result = telegram_call(method, dict(fields, chat_id=cid), file_field, file_path)
+            if cid != str(TELEGRAM_CHAT_ID).strip():
+                log(f"   NOTE: the correct chat id is {cid} (not {TELEGRAM_CHAT_ID}).")
+                log(f'   Please change it at the top of the script: TELEGRAM_CHAT_ID = "{cid}"')
+            return result
+        except TelegramError as e:
+            if e.chat_not_found and i < len(variants) - 1:
+                log(f"   Chat {cid} not found - trying {variants[i + 1]} ...")
+                continue
+            raise
+
+
+def find_chats():
+    """List the chats where the bot recently got messages / was added."""
+    log("Looking for chats the bot can see ...")
+    try:
+        updates = telegram_call("getUpdates", {"limit": "100"})
+    except TelegramError as e:
+        log(f"ERROR: {e}")
+        return 1
+    chats = {}
+    for u in updates or []:
+        for key in ("message", "channel_post", "my_chat_member", "edited_message",
+                    "edited_channel_post", "chat_member"):
+            chat = (u.get(key) or {}).get("chat")
+            if chat:
+                chats[chat["id"]] = chat
+    if not chats:
+        log("The bot sees no chats yet. Do this, then run --find-chat again:")
+        log("   1. Add the bot to the channel/group as ADMIN (right 'Post messages').")
+        log("   2. Write any message in that channel/group (e.g. 'test').")
+        return 1
+    log("Chats the bot can see (copy the id into TELEGRAM_CHAT_ID):")
+    for cid, chat in chats.items():
+        name = chat.get("title") or chat.get("username") or chat.get("first_name") or ""
+        log(f"   id = {cid}    type = {chat.get('type')}    name = {name}")
+    return 0
+
+
 # -------------------------------------------------------------------- main --
 def main(opts):
     rotate_log()
     log("=" * 60)
     log("Start: send report to Telegram")
 
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        log("ERROR: fill in TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID at the top of this script.")
+    if not TELEGRAM_BOT_TOKEN:
+        log("ERROR: fill in TELEGRAM_BOT_TOKEN at the top of this script.")
+        return 1
+    if opts.find_chat:
+        return find_chats()
+    if not TELEGRAM_CHAT_ID:
+        log("ERROR: fill in TELEGRAM_CHAT_ID at the top of this script "
+            "(run with --find-chat to see it).")
         return 1
 
     if opts.test:
         log("Sending a test message ...")
         try:
-            telegram_call("sendMessage", {"chat_id": TELEGRAM_CHAT_ID,
-                                          "text": "Тест: бот работает ✅"})
+            send_to_chat("sendMessage", {"text": "Тест: бот работает ✅"})
         except TelegramError as e:
             log(f"ERROR: {e}")
             return 1
@@ -298,9 +365,7 @@ def main(opts):
 
     log("Sending to Telegram ...")
     try:
-        result = telegram_call("sendDocument",
-                               {"chat_id": TELEGRAM_CHAT_ID, "caption": caption},
-                               "document", pdf)
+        result = send_to_chat("sendDocument", {"caption": caption}, "document", pdf)
     except TelegramError as e:
         log(f"ERROR: {e}")
         return 1
@@ -317,6 +382,7 @@ def parse_args():
     p.add_argument("--file", help="PDF to send (default: yesterday's PDF in 03 PDF)")
     p.add_argument("--date", help="send the PDF of this date, DD.MM.YYYY (default: yesterday)")
     p.add_argument("--force", action="store_true", help="send again even if already sent")
+    p.add_argument("--find-chat", action="store_true", help="show the chat ids the bot can see")
     p.add_argument("--test", action="store_true", help="only send a test message")
     p.add_argument("--no-pause", action="store_true", help="do not wait for Enter at the end")
     return p.parse_args()
