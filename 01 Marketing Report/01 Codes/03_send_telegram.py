@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 r"""
-Step 3 of the Marketing Report: send yesterday's PDF report to the Telegram channel.
+Step 3 of the Marketing Report: send today's PDF report to the Telegram channel.
 
-  1. Finds the PDF of the report date (yesterday) in
+  1. Finds the PDF of the report date (today) in
          D:\audit automation\01 Marketing Report\03 PDF
-     e.g. "Записы Кол центр за 16-12-2026.pdf"
+     e.g. "Записы Кол центр за 17-12-2026.pdf"
   2. Sends it to the Telegram channel with the message:
          Здравствуйте, коллеги!
 
-         Направляем отчёт колл-центра за 16.12.2026.
+         Направляем отчёт колл-центра за 17.12.2026.
   3. Remembers what was sent, so the same PDF is not sent twice by mistake
      (use --force to send it again).
 
@@ -17,8 +17,8 @@ The bot must be an ADMIN of the channel with the right to post messages.
 Uses only standard Python - nothing to install.
 
 Command line options (all optional):
-  --file PATH        send this PDF instead of yesterday's
-  --date DD.MM.YYYY  send the PDF of this date (default: yesterday)
+  --file PATH        send this PDF instead of today's
+  --date DD.MM.YYYY  send the PDF of this date (default: today)
   --force            send again even if it was already sent
   --test             only send a short test message (checks token / chat id)
   --find-chat        show the chats (and their ids) the bot can see
@@ -53,8 +53,8 @@ CAPTION_TEMPLATE = (
     "Направляем отчёт колл-центра за {date}."
 )
 
-# Report date = today minus this many days (1 = yesterday)
-REPORT_DAYS_BACK = 1
+# Report date = today minus this many days (0 = today, 1 = yesterday)
+REPORT_DAYS_BACK = 0
 DATE_FORMAT = "%d.%m.%Y"
 
 # True = do not send the same PDF twice (unless --force)
@@ -419,9 +419,9 @@ def main(opts):
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Send yesterday's PDF report to Telegram.")
-    p.add_argument("--file", help="PDF to send (default: yesterday's PDF in 03 PDF)")
-    p.add_argument("--date", help="send the PDF of this date, DD.MM.YYYY (default: yesterday)")
+    p = argparse.ArgumentParser(description="Send today's PDF report to Telegram.")
+    p.add_argument("--file", help="PDF to send (default: today's PDF in 03 PDF)")
+    p.add_argument("--date", help="send the PDF of this date, DD.MM.YYYY (default: today)")
     p.add_argument("--force", action="store_true", help="send again even if already sent")
     p.add_argument("--find-chat", action="store_true", help="show the chat ids the bot can see")
     p.add_argument("--test", action="store_true", help="only send a test message")

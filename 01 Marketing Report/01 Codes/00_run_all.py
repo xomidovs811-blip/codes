@@ -4,7 +4,7 @@ Marketing Report - run all steps in order (for Windows Task Scheduler).
 
   01_unzip_reports.py    unzip the 1C reports from the server
   02_refresh_and_pdf.py  rename + update the newest report, make the PDF
-  03_send_telegram.py    send yesterday's PDF to the Telegram group
+  03_send_telegram.py    send today's PDF to the Telegram group
 
 Rules:
   * Step 01 failing (e.g. the server is down) does NOT stop the run: the

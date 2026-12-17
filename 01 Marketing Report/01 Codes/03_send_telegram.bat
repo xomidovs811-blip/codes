@@ -1,7 +1,7 @@
 @echo off
 rem ============================================================
 rem  Runs 03_send_telegram.py:
-rem  sends yesterday's PDF report to the Telegram channel.
+rem  sends today's PDF report to the Telegram channel.
 rem  Keep this .bat file in the same folder as the .py file.
 rem  Double-click to run. Extra options are passed to the script,
 rem  e.g.:  03_send_telegram.bat --test

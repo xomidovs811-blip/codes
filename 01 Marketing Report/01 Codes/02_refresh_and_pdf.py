@@ -4,12 +4,14 @@ Step 2 of the Marketing Report: update the latest Excel report and save it as PD
 
   1. Finds the LAST (newest) Excel file in
          D:\audit automation\01 Marketing Report\02 Reports
-  2. Renames it to yesterday's date, e.g.
-         "Записы Кол центр за 15-12-2026.xlsx" -> "Записы Кол центр за 16-12-2026.xlsx"
-     and opens it in Excel (hidden), with editing allowed
+  2. Makes a COPY of it with TODAY's date, e.g.
+         "Записы Кол центр за 16-12-2026.xlsx" -> "Записы Кол центр за 17-12-2026.xlsx"
+     (the old file stays in the folder as the archive of its day; if today's file
+     already exists - the script runs twice a day - that file is used again)
+     and opens it in Excel, with editing allowed
      ("Разрешить редактирование" - the Protected View / "blocked file" mark
      is removed automatically).
-  3. Writes YESTERDAY's date into the "Дата" field (the cell to the right of
+  3. Writes TODAY's date into the "Дата" field (the cell to the right of
      the "Дата" label at the top of the report).
   4. Data -> Refresh All, and waits until every query / connection / pivot
      table has finished refreshing and Excel has finished calculating.
@@ -17,7 +19,8 @@ Step 2 of the Marketing Report: update the latest Excel report and save it as PD
   6. Makes a LANDSCAPE PDF of only the "Таблица" sheet (only the area with
      data - no empty cells, no other sheets), the whole table on one page, in
          D:\audit automation\01 Marketing Report\03 PDF
-     named like the renamed report: "Записы Кол центр за 16-12-2026.pdf"
+     named like today's report: "Записы Кол центр за 17-12-2026.pdf"
+     (one PDF per day - the older PDFs stay as the archive)
   7. Closes the file and Excel.
 
 The page settings used for the PDF are NOT saved into the Excel file.
@@ -27,8 +30,8 @@ Needs: Windows, Microsoft Excel, Python 3 and the "pywin32" package
 
 Command line options (all optional):
   --file PATH        use this Excel file instead of the newest one
-  --date DD.MM.YYYY  report date to write into "Дата" (default: yesterday)
-  --no-rename        do not rename the Excel file
+  --date DD.MM.YYYY  report date to write into "Дата" (default: today)
+  --no-rename        do not make a dated copy, update the newest file itself
   --no-date          do not change the "Дата" field
   --no-refresh       do not refresh, only make the PDF
   --no-pdf           only update and save, no PDF
@@ -41,6 +44,7 @@ Command line options (all optional):
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -55,8 +59,8 @@ PDF_DIR = r"D:\audit automation\01 Marketing Report\03 PDF"
 # Which files count as reports
 REPORT_EXTENSIONS = (".xlsx", ".xlsm", ".xlsb", ".xls")
 
-# Report date = today minus this many days (1 = yesterday)
-REPORT_DAYS_BACK = 1
+# Report date = today minus this many days (0 = today, 1 = yesterday)
+REPORT_DAYS_BACK = 0
 DATE_FORMAT = "%d.%m.%Y"                 # 16.12.2026
 
 # The "Дата" field: the script finds the cell with this text and writes the
@@ -65,8 +69,9 @@ DATE_LABEL = "Дата"
 # Or give the exact cell, e.g. "C2" or "Отчет!C2". Empty = find it by DATE_LABEL.
 DATE_CELL = ""
 
-# True = rename the Excel file to the report date before opening it
-#        ("... за 15-12-2026.xlsx" -> "... за 16-12-2026.xlsx")
+# True = make a copy of the newest Excel file with the report date in its name
+#        ("... за 16-12-2026.xlsx" -> new file "... за 17-12-2026.xlsx") and update
+#        the copy. The older files are kept untouched as the daily archive.
 RENAME_REPORT = True
 
 # File name (Excel and PDF) when the name has NO date in it yet:
@@ -259,21 +264,31 @@ def pdf_path_for(report_path, report_date):
     return os.path.join(PDF_DIR, name_with_date(name, report_date) + ".pdf")
 
 
-def rename_to_report_date(report_path, report_date):
-    """Rename the Excel file to the report date. Returns the new path."""
+def copy_to_report_date(report_path, report_date):
+    """Today's report file: a COPY of the newest report, named with the report
+    date. The newest report itself is not changed (it is the archive of its day).
+    Returns the path of the file to update."""
     folder = os.path.dirname(report_path)
     name, ext = os.path.splitext(os.path.basename(report_path))
     new_path = os.path.join(folder, name_with_date(name.strip(), report_date) + ext)
     if os.path.normcase(new_path) == os.path.normcase(report_path):
-        log("   File name already has the report date - not renamed.")
+        log("   Today's report file already exists - updating it again.")
         return report_path
     if os.path.exists(new_path):
-        raise RuntimeError(f"cannot rename - a file with this name already exists: {new_path}")
+        log(f"   Today's report file already exists - updating it again: {os.path.basename(new_path)}")
+        return new_path
+    tmp = new_path + ".copying"
     try:
-        os.rename(report_path, new_path)
+        shutil.copyfile(report_path, tmp)
+        os.replace(tmp, new_path)
     except OSError as e:
-        raise RuntimeError(f"cannot rename the file (is it open?): {e}")
-    log(f"   Renamed: {os.path.basename(report_path)}  ->  {os.path.basename(new_path)}")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise RuntimeError(f"cannot make today's copy of the report: {e}")
+    log(f"   New file for today: {os.path.basename(new_path)}")
+    log(f"   (kept as archive: {os.path.basename(report_path)})")
     return new_path
 
 
@@ -1088,17 +1103,18 @@ def main(opts):
         return 1
     import pywintypes
 
+    if RENAME_REPORT and not opts.no_rename:
+        log("0. Making today's report file ...")
+        try:
+            report = copy_to_report_date(report, report_date)
+        except RuntimeError as e:
+            log(f"ERROR: {e}")
+            return 1
+
     if is_file_locked(report) and not free_locked_file(report):
         log("ERROR: the report is open in Excel. Close it (save first if needed) and run again.")
         return 1
 
-    if RENAME_REPORT and not opts.no_rename:
-        log("0. Renaming the report to the report date ...")
-        try:
-            report = rename_to_report_date(report, report_date)
-        except RuntimeError as e:
-            log(f"ERROR: {e}")
-            return 1
     pdf_path = pdf_path_for(report, report_date)
 
     unblock_file(report)
@@ -1170,8 +1186,8 @@ def main(opts):
 def parse_args():
     p = argparse.ArgumentParser(description="Update the latest marketing report and save it as PDF.")
     p.add_argument("--file", help="Excel file to use (default: newest file in 02 Reports)")
-    p.add_argument("--date", help="report date DD.MM.YYYY (default: yesterday)")
-    p.add_argument("--no-rename", action="store_true", help="do not rename the Excel file")
+    p.add_argument("--date", help="report date DD.MM.YYYY (default: today)")
+    p.add_argument("--no-rename", action="store_true", help="do not make a dated copy of the Excel file")
     p.add_argument("--no-date", action="store_true", help="do not change the 'Дата' field")
     p.add_argument("--no-refresh", action="store_true", help="do not refresh, only make the PDF")
     p.add_argument("--no-pdf", action="store_true", help="only update and save")
