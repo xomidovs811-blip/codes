@@ -546,6 +546,12 @@ def open_workbook(app, path):
     return wb
 
 
+# COM errors that mean Excel itself is gone (closed, crashed, killed)
+EXCEL_GONE = (-2147023170,   # 0x800706BE  remote procedure call failed
+              -2147023174,   # 0x800706BA  RPC server is unavailable
+              -2147417848)   # 0x80010108  object disconnected from its clients
+
+
 def connection_list(wb):
     """Every data connection: (name, connection, OLEDB/ODBC part or None)."""
     result = []
@@ -593,6 +599,11 @@ def refresh_workbook(app, wb):
                 com_retry(lambda: conn.Refresh())
                 log(f"         OK in {time.time() - t:.0f} s")
             except pywintypes.com_error as e:
+                if e.hresult in EXCEL_GONE:
+                    raise RuntimeError(
+                        f"Excel was closed (or crashed) while refreshing '{name}' after "
+                        f"{time.time() - t:.0f} s. Do not close the Excel window while the "
+                        "script works - run the script again.")
                 failed.append(name)
                 log(f"         ERROR after {time.time() - t:.0f} s: {com_message(e)}")
 
