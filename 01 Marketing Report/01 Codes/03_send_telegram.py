@@ -33,6 +33,7 @@ import sys
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import date, datetime, timedelta
@@ -203,9 +204,19 @@ def telegram_call(method, fields, file_field=None, file_path=None):
     """Call a Telegram Bot API method. Returns the 'result' part of the answer."""
     url = f"{API_URL}/bot{TELEGRAM_BOT_TOKEN}/{method}"
     for attempt in range(1, SEND_RETRIES + 1):
-        body, content_type = _multipart(fields, file_field, file_path)
-        request = urllib.request.Request(url, data=body, method="POST",
-                                         headers={"Content-Type": content_type})
+        if file_path:
+            # uploading the PDF: multipart form (like a browser upload)
+            body, content_type = _multipart(fields, file_field, file_path)
+            request = urllib.request.Request(url, data=body, method="POST",
+                                             headers={"Content-Type": content_type})
+        elif fields:
+            # plain text fields: normal web form
+            body = urllib.parse.urlencode(fields).encode("utf-8")
+            request = urllib.request.Request(
+                url, data=body, method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"})
+        else:
+            request = urllib.request.Request(url, method="GET")
         try:
             with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
                 answer = json.loads(response.read().decode("utf-8"))
@@ -215,10 +226,12 @@ def telegram_call(method, fields, file_field=None, file_path=None):
                                 "chat not found" in (answer.get("description") or "").lower())
 
         except urllib.error.HTTPError as e:
+            raw = ""
             try:
-                answer = json.loads(e.read().decode("utf-8"))
+                raw = e.read().decode("utf-8", errors="replace")
+                answer = json.loads(raw)
             except Exception:
-                answer = {}
+                answer = {"description": raw.strip()[:300] or None}
             wait = (answer.get("parameters") or {}).get("retry_after")
             if e.code == 429 and wait and attempt < SEND_RETRIES:      # too many messages
                 log(f"   Telegram asks to wait {wait} s ...")
