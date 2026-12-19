@@ -5,12 +5,8 @@ Step 3 of the Marketing Report: send today's PDF report to the Telegram channel.
   1. Finds the PDF of the report date (today) in
          D:\audit automation\01 Marketing Report\03 PDF
      e.g. "Записы Кол центр за 17-12-2026.pdf"
-  2. Sends it to the Telegram channel with the message (CAPTION_TEMPLATE):
-         Доброе утро, коллеги!
-
-         В утреннюю рассылку добавлен новый отчёт.
-
-         Он показывает количество записей на сегодня и на последующие дни ...
+  2. Sends it to the Telegram channel - only the file, without any message
+     (Telegram shows the file name). A message can be added in CAPTION_TEMPLATE.
   3. Remembers what was sent, so the same PDF is not sent twice by mistake
      (use --force to send it again).
 
@@ -49,16 +45,10 @@ TELEGRAM_BOT_TOKEN = ""
 TELEGRAM_CHAT_ID = ""      # e.g. "-1004354365533", or a public chat's "@name"
 
 # Message sent with the PDF (max 1024 characters).
-# You may write {date} anywhere in it - it is replaced with the report date (17.12.2026).
-CAPTION_TEMPLATE = (
-    "Доброе утро, коллеги!\n"
-    "\n"
-    "В утреннюю рассылку добавлен новый отчёт.\n"
-    "\n"
-    "Он показывает количество записей на сегодня и на последующие дни "
-    "по каждому направлению, с разбивкой по источникам записи — "
-    "колл-центр и другие каналы."
-)
+# ""  = no message, only the PDF file is sent (Telegram shows its file name).
+# You may write {date} in a message - it is replaced with the report date (19.12.2026),
+# e.g. CAPTION_TEMPLATE = "Отчёт за {date}"
+CAPTION_TEMPLATE = ""
 
 # Report date = today minus this many days (0 = today, 1 = yesterday)
 REPORT_DAYS_BACK = 0
@@ -409,11 +399,12 @@ def main(opts):
         log("Already sent to Telegram earlier - not sending again (use --force to resend).")
         return 0
 
-    caption = CAPTION_TEMPLATE.format(date=report_date.strftime(DATE_FORMAT))[:MAX_CAPTION]
+    caption = CAPTION_TEMPLATE.format(date=report_date.strftime(DATE_FORMAT))[:MAX_CAPTION].strip()
+    fields = {"caption": caption} if caption else {}     # no message = only the file
 
-    log("Sending to Telegram ...")
+    log("Sending to Telegram ..." + ("" if caption else "  (file only, no message)"))
     try:
-        result = send_to_chat("sendDocument", {"caption": caption}, "document", pdf)
+        result = send_to_chat("sendDocument", fields, "document", pdf)
     except TelegramError as e:
         log(f"ERROR: {e}")
         return 1
